@@ -235,22 +235,48 @@ def test_minus_kd_keeps_org_star():
     assert scored["rating_bonus"] == 48_000
 
 
-def test_select_prefers_rating_over_weight():
-    """F1 DOCFIX: the live queue is rating-ordered by decision — a
-    300k-weight 1.3 card loses its map group to a 40k-weight 1.9, and
-    the top card overall is the highest rating across maps."""
+def test_select_orders_by_the_injected_rank():
+    """The pick follows the rank function, not HLTV rating."""
+    import cs2archive.listener.daemon as daemon
+
     cards = [
-        ("backlog/nobody.json", {
-            "player": "x", "map": "Mirage", "rating": 1.9, "weight": 40_000,
-        }),
-        ("backlog/donk.json", {
-            "player": "donk", "map": "Mirage", "rating": 1.3, "weight": 300_000,
-        }),
-        ("backlog/other-map.json", {
-            "player": "y", "map": "Nuke", "rating": 2.1, "weight": 50_000,
-        }),
+        ("backlog/high-rating.json", {"player": "x", "map": "Mirage", "rating": 2.1}),
+        ("backlog/model-favourite.json", {"player": "donk", "map": "Nuke", "rating": 1.3}),
     ]
-    assert listener.select_best_card(cards)[0][0] == "backlog/other-map.json"
+    model_rank = lambda meta: (meta["player"] == "donk",)  # noqa: E731
+    assert listener.select_best_card(cards, model_rank)[0][0] == \
+        "backlog/model-favourite.json"
+    assert listener.select_best_card(cards, daemon._rating_rank)[0][0] == \
+        "backlog/high-rating.json"
+
+
+def test_card_rank_puts_rating_before_the_star(monkeypatch):
+    """Rating leads; the star only breaks ties.
+
+    No fitted model beat rating on our own channel out-of-fold (0.474 for our
+    data, 0.483 for LIM, 0.577 for rating over 80 pairs), so rating stays the
+    primary key and the star is demoted to a tiebreak.
+    """
+    import cs2archive.listener.daemon as daemon
+
+    monkeypatch.setattr(
+        daemon, "_demand_star",
+        lambda meta: {"star": 1.8, "plain": 1.0}[meta["player"]],
+    )
+    assert daemon._card_rank({"player": "plain", "rating": 2.0}) > \
+        daemon._card_rank({"player": "star", "rating": 1.0})
+
+
+def test_card_rank_breaks_rating_ties_on_the_star(monkeypatch):
+    """Equal ratings fall through to the demand star."""
+    import cs2archive.listener.daemon as daemon
+
+    monkeypatch.setattr(
+        daemon, "_demand_star",
+        lambda meta: {"star": 1.8, "plain": 1.0}[meta["player"]],
+    )
+    assert daemon._card_rank({"player": "star", "rating": 1.5}) > \
+        daemon._card_rank({"player": "plain", "rating": 1.5})
 
 
 def test_queue_sorts_by_rating_then_path():

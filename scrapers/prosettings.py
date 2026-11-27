@@ -36,6 +36,45 @@ _RES_RE = re.compile(r"^(\d+)\s*[x×]\s*(\d+)$", re.I)
 _NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 _PLAYER_URL = "https://prosettings.net/players/{slug}/"
+_SEARCH_URL = "https://prosettings.net/wp-json/wp/v2/search"
+
+
+def _slug_for(nick: str) -> str:
+    return nick.lower().replace(" ", "-")
+
+
+def _search_slug(nick: str, sess: requests.Session) -> str | None:
+    """Resolve a nickname to its prosettings slug via the site's own search.
+
+    Nicknames and slugs drift (cobrazera is indexed as /players/cobra/), so a
+    direct-slug 404 is not proof the player is missing. Only a hit whose title
+    matches the nickname is accepted, so a fuzzy search can't swap in another
+    player's settings.
+    """
+    try:
+        resp = sess.get(_SEARCH_URL, params={"search": nick}, headers=_UA, timeout=60)
+        if resp.status_code != 200:
+            return None
+        for hit in resp.json():
+            if str(hit.get("title") or "").strip().lower() != nick.lower():
+                continue
+            m = re.search(r"/players/([^/]+)/?$", str(hit.get("url") or ""))
+            if m:
+                return m.group(1)
+    except Exception:
+        return None
+    return None
+
+
+def _player_page(nick: str, sess: requests.Session):
+    """GET a player's page, retrying once via search when the slug 404s."""
+    resp = sess.get(_PLAYER_URL.format(slug=_slug_for(nick)), headers=_UA, timeout=60)
+    if resp.status_code == 200:
+        return resp
+    slug = _search_slug(nick, sess)
+    if slug and slug != _slug_for(nick):
+        resp = sess.get(_PLAYER_URL.format(slug=slug), headers=_UA, timeout=60)
+    return resp
 
 
 def _parse_resolution(text: str) -> tuple[int, int] | None:
@@ -92,10 +131,9 @@ def scrape_player_viewmodel(
     nick = (nickname or "").strip()
     if not nick:
         return {}
-    slug = nick.lower().replace(" ", "-")
     sess = session or requests.Session()
     try:
-        resp = sess.get(_PLAYER_URL.format(slug=slug), headers=_UA, timeout=60)
+        resp = _player_page(nick, sess)
         if resp.status_code != 200:
             return {}
         soup = BeautifulSoup(resp.text, "lxml")
@@ -145,10 +183,9 @@ def scrape_player_crosshair(
     nick = (nickname or "").strip()
     if not nick:
         return {}
-    slug = nick.lower().replace(" ", "-")
     sess = session or requests.Session()
     try:
-        resp = sess.get(_PLAYER_URL.format(slug=slug), headers=_UA, timeout=60)
+        resp = _player_page(nick, sess)
         if resp.status_code != 200:
             return {}
         soup = BeautifulSoup(resp.text, "lxml")
@@ -270,6 +307,10 @@ def crosshair_convars(settings: dict, *, screen_height: int = 1440) -> list[str]
                 length_f, thick_f, gap_f, screen_height=screen_height,
             )
         else:
+            # Post-Rush Hour values are plain pixels: use the numbers the pro
+            # actually has in game. Do NOT rescale by screen height — that
+            # inflates the crosshair (e.g. ZywOo 3/2/2 became 4/3/3) and made
+            # renders look bigger than the player's own POV.
             length_i = max(0, min(255, int(round(length_f))))
             thick_i = max(0, min(31, int(round(thick_f))))
             gap_i = max(0, min(128, int(round(gap_f))))
@@ -640,10 +681,9 @@ def scrape_player_video_settings(
     nick = (nickname or "").strip()
     if not nick:
         return None
-    slug = nick.lower().replace(" ", "-")
     sess = session or requests.Session()
     try:
-        resp = sess.get(_PLAYER_URL.format(slug=slug), headers=_UA, timeout=60)
+        resp = _player_page(nick, sess)
         if resp.status_code != 200:
             return None
         soup = BeautifulSoup(resp.text, "lxml")

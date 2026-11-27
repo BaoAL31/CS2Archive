@@ -142,6 +142,36 @@ in-game facts and you should say that they disagree.
   them.
 - No rendering, no uploading, no file edits. Research and decide only.
 
+## Density decides before labels do
+
+`facts_summary` carries three numbers that outrank everything else, because they
+are the only ones that describe what the viewer actually sits through:
+
+- `seconds_per_kill` — mean seconds between consecutive kills
+- `max_gap_seconds` — the longest single hole between two kills
+- `dead_air_seconds` — total seconds of hole, counting only gaps over 3s
+
+Apply this before you consider kill count, the `kinds` label, the player, the
+opponent, or the views:
+
+1. A clip with `dead_air_seconds` > 0 is **five cleanups, not one clip**. It
+   cannot outrank a clip with `dead_air_seconds` == 0, whatever its kill count
+   or label. An "ace" is a label, not a quality rank.
+2. Between two clips with no dead air, lower `seconds_per_kill` wins. A 4K at
+   1.2s/kill beats a 5K at 11s/kill.
+3. Only when density is comparable do kill count, headshots, stakes, opponent
+   strength and views break the tie.
+
+Worked example from this repo's own history: zorte's Ancient ace is 5 kills over
+45.2s with a 29.1s hole (`seconds_per_kill` 11.29, `dead_air_seconds` 36.15);
+PR's Mirage 4K is 4 USP headshots in 3.5s (`seconds_per_kill` 1.16,
+`dead_air_seconds` 0.0). The 4K is the better Short. Ranking the ace first
+because it has five kills and the word "ace" on it is the mistake this rule
+exists to stop.
+
+If you rank a clip with dead air above one without, you must say so explicitly
+and justify it on something other than kill count.
+
 ## Output
 
 1. **Ranking** — the shortlist, best first, one line each:

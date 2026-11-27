@@ -399,3 +399,6 @@ When adding a new “incompatible” patch, put the **patch string** on the list
 - How best to initialize the frame hook reliably across supported CS2 builds while preserving demo UI setup and normal startup ordering.
 
 For another spontaneous Steam-online failure, preserve the **engine console log and plugin log before CSDM cleans them up**, along with PID/module history and the demo patch version. Compare background-map loading and sign-on ordering with the controlled failure. Count only the tested CS2's encoder processes; unrelated encoders do not prove that this capture started.
+
+
+| CS2 1.42.0.1 | HLAE 2.193.2 (AfxHookSource2 0.42.2, released 2026-11-24, "Adjusted to CS2 update (1.42.0.1)") | installed 2026-11-25, pending live verify |

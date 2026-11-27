@@ -887,6 +887,7 @@ class Pipeline:
     def run(self) -> None:
         _harden_stdio()
         self._start_resource_monitor()
+        self._start_screen_off()
         log_path = PROJECT_ROOT / "logs" / f"{self.run_id}.log"
         print(f"Pipeline log -> {log_path.resolve()}")
         self._setup_logging()
@@ -894,6 +895,7 @@ class Pipeline:
         try:
             self._run_steps()
         finally:
+            self._stop_screen_off()
             self._stop_resource_monitor()
             release_global_lock(lock_fd)
 
@@ -902,6 +904,33 @@ class Pipeline:
     # slow / was it throttled?" is unanswerable after the fact. Enabled by
     # default, opt out with --no-resource-log, sample interval via
     # --resource-interval.
+    # ── Screen-off automation ─────────────────────────────────────────
+    # "Render with the panel dark" must not need a hand on the monitor button.
+    # Uses Windows DPMS (never DDC standby: that wedges this panel's DDC until a
+    # physical power cycle) and re-asserts on a timer because every CS2 launch
+    # sets a new display mode and the panel wakes for it.
+    def _start_screen_off(self) -> None:
+        if str(getattr(self.args, "screen", "keep")).lower() != "off":
+            return
+        try:
+            from cs2archive.keep_awake import DisplayDarkener
+        except Exception:
+            return
+        dark = DisplayDarkener(interval=float(getattr(self.args, "screen_interval", 15.0)))
+        dark.start()
+        self._screen_off = dark
+
+    def _stop_screen_off(self) -> None:
+        dark = getattr(self, "_screen_off", None)
+        if dark is None:
+            return
+        try:
+            dark.stop()
+            print("  [screen] display restored", flush=True)
+        except Exception:
+            pass
+        self._screen_off = None
+
     def _start_resource_monitor(self) -> None:
         if getattr(self.args, "resource_log", True) is False:
             return
@@ -1025,19 +1054,47 @@ class Pipeline:
 
         if "already in database" in combined:
             print("  [OK] Already analyzed")
+        elif r.returncode == 0 and not combined.strip():
+            # csdm analyze prints nothing and exits 0 for demo formats its parser
+            # cannot read (BLAST Rivals 2026 demos, 2026-11-14). Reporting "done"
+            # here just moves the failure one step later with a misleading code.
+            fail(1, "ANALYZE_DEMO_UNPARSEABLE",
+                 "csdm analyze printed nothing and exited 0 - the demo format is "
+                 "not supported by the installed csdm build")
         elif r.returncode == 0:
             print("  [OK] Analysis done")
         else:
             fail(1, "ANALYZE_FAILED", f"csdm analyze returned {r.returncode}: {combined[:300]}")
 
         with tempfile.TemporaryDirectory() as tmp:
-            r2 = subprocess.run([CSDM, "json", str(self.demo_path), "--output-folder", tmp],
-                                capture_output=True, text=True, timeout=300)
+            json_cmd = [CSDM, "json", str(self.demo_path), "--output-folder", tmp]
+            r2 = subprocess.run(json_cmd, capture_output=True, text=True, timeout=300)
+            # csdm 3.20.1 FAILS with "unknown demo source" (PBDEMS2 / PGL / BLAST
+            # demos) while still exiting 0 and writing nothing, so the exit code
+            # alone cannot gate the fallback — an empty export with that stderr is
+            # also a source failure. Without this, every new PBDEMS2 card died at
+            # step 1 with ANALYZE_NO_JSON (2026-11-14).
+            out_low = ((r2.stdout or "") + (r2.stderr or "")).lower()
+            if "unknown demo source" in out_low and (r2.returncode != 0
+                                                     or not list(Path(tmp).glob("*.json"))):
+                print("  [PGL] csdm json: retrying with --source challengermode...")
+                json_cmd += ["--source", "challengermode"]
+                r2 = subprocess.run(json_cmd, capture_output=True, text=True, timeout=300)
             if r2.returncode != 0:
-                fail(1, "ANALYZE_JSON_FAILED", f"csdm json export failed: {r2.stderr[:200]}")
+                fail(1, "ANALYZE_JSON_FAILED",
+                     f"csdm json export failed: {(r2.stderr or r2.stdout or '')[:300]}")
             jf = list(Path(tmp).glob("*.json"))
+            if not jf and "no demos to export" in out_low:
+                # The demo never entered csdm's database: its parser choked on the
+                # format, so `analyze` had nothing to record. Not a pipeline bug and
+                # not fixable locally - upstream csdm needs to support the demo.
+                fail(1, "ANALYZE_DEMO_UNPARSEABLE",
+                     "csdm cannot parse this demo format (analyze stored nothing): "
+                     + ((r2.stderr or r2.stdout or "").strip()[:300] or "(no output)"))
             if not jf:
-                fail(1, "ANALYZE_NO_JSON", "csdm json produced no output files")
+                fail(1, "ANALYZE_NO_JSON",
+                     "csdm json produced no output files: "
+                     + ((r2.stderr or r2.stdout or "").strip()[:300] or "(no output)"))
             data = json.loads(jf[0].read_text(encoding="utf-8"))
             rounds = data.get("rounds", [])
             kills = data.get("kills", [])
@@ -3174,6 +3231,21 @@ def main() -> None:
         default=150.0,
         help="Seconds to wait for a new >=1 MB sequence file before declaring a failed HLAE "
              "hook (default: 150). The vanilla-viewer failure produces nothing.",
+    )
+    parser.add_argument(
+        "--screen",
+        choices=("keep", "off"),
+        default="keep",
+        help="keep (default): leave the display alone. off: hold the display dark "
+             "for the whole run (Windows DPMS, re-asserted every "
+             "--screen-interval seconds, restored at the end). DDC standby is "
+             "deliberately NOT used — it wedges this panel's DDC channel.",
+    )
+    parser.add_argument(
+        "--screen-interval",
+        type=float,
+        default=15.0,
+        help="Seconds between display-off re-assertions (default 15).",
     )
     parser.add_argument(
         "--resource-log",

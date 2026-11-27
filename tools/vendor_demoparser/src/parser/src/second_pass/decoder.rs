@@ -21,6 +21,13 @@ pub enum Decoder {
     FloatCoordDecoder,
     FloatSimulationTimeDecoder,
     Fixed64Decoder,
+    // CS2 update 2026-11-11: integers tagged fixed8/fixed16/fixed32 are sent as N
+    // RAW bits instead of a varint. Decoded as a varint, any value >= 128 eats an
+    // extra byte and derails the rest of the packet, which surfaces far away as
+    // EntityNotFound. Mirrors markus-wa/demoinfocs-golang#764/#765.
+    FixedBitsDecoder(u8),
+    FixedBits64Decoder(u8),
+    FixedBitsSignedDecoder(u8),
     QanglePitchYawDecoder,
     Qangle3Decoder(u8),
     QangleVarDecoder,
@@ -57,6 +64,13 @@ impl<'a> Bitreader<'a> {
             VectorNormalDecoder => Ok(Variant::VecXYZ(self.decode_normal_vec()?)),
             Unsigned64Decoder => Ok(Variant::U64(self.read_varint_u_64()?)),
             Fixed64Decoder => Ok(Variant::U64(self.decode_uint64()?)),
+            FixedBitsDecoder(n) => Ok(Variant::U32(self.read_nbits(*n as u32)?)),
+            FixedBits64Decoder(n) => Ok(Variant::U64(self.read_nbits(*n as u32)? as u64)),
+            FixedBitsSignedDecoder(n) => {
+                let bits = self.read_nbits(*n as u32)?;
+                let shift = 32 - *n as u32;
+                Ok(Variant::I32(((bits as i32) << shift) >> shift))
+            }
             VectorFloatCoordDecoder => Ok(Variant::VecXYZ(self.decode_vector_float_coord()?)),
             AmmoDecoder => Ok(Variant::U32(self.decode_ammo()?)),
             QanglePresDecoder => Ok(Variant::VecXYZ(self.decode_qangle_variant_pres()?)),

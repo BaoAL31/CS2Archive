@@ -29,8 +29,14 @@ from cs2archive.shorts.pro_context import (derby_heat, event_tier, index_ratings
                                 parse_pro_title, rating_bucket,
                                 same_team, series_context)
 
-# LIM pro only: multi-channel (CAL/EDCS/own) lost on both val loss
-# (0.237 vs 0.119) and top-20 overlap (7 vs 12). Revisit at 3x rows.
+# LIM pro only by default. Multi-channel was re-tested 2026-11-15 at ~3x the
+# rows it originally lost on (1261 vs 536): the pooled fit wins in-sample
+# (val spearman 0.807 vs 0.549, test 0.642 vs 0.389) but collapses
+# leave-one-channel-out — held-out pairwise 0.480 (CAL), 0.200 (EDCS),
+# 0.528 (LIM) against rating's 0.559/0.533/0.528. The pooled skill is channel
+# structure, not demand, so the default stays single-channel. Re-run the
+# comparison with ``--channels`` plus
+# ``python -m cs2archive.shorts.eval_pov_selector`` before changing it.
 CHANNELS = ("LIM-CS POV | Pro Tournaments",)
 # Own channel excluded from training: tiny base, promo-driven views
 # (val MSE 1.2 vs 0.2-0.4 elsewhere). Revisit at 10x subs.
@@ -47,7 +53,8 @@ def is_pro_style(title: str, channel: str) -> bool:
     return bool(re.search(r"\bvs\b", text, re.I)) and not _FACEIT_RES.search(text)
 
 
-def build() -> tuple[list[dict], dict]:
+def build(channels: tuple[str, ...] | None = None) -> tuple[list[dict], dict]:
+    channels = CHANNELS if channels is None else channels
     orgs = load_roster_orgs()
     aliases = recognised_aliases(orgs)
     try:
@@ -68,7 +75,7 @@ def build() -> tuple[list[dict], dict]:
     skipped = {"no_player": 0, "no_views": 0}
     with HISTORY.open(encoding="utf-8-sig", newline="") as fh:
         for source in csv.DictReader(fh):
-            if str(source.get("channel") or "") not in CHANNELS:
+            if str(source.get("channel") or "") not in channels:
                 continue
             if not is_pro_style(str(source.get("title") or ""),
                                  str(source.get("channel") or "")):
@@ -165,17 +172,26 @@ def build() -> tuple[list[dict], dict]:
     return rows, skipped
 
 
-def main() -> int:
-    rows, skipped = build()
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    with OUT.open("w", encoding="utf-8") as fh:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--channels", nargs="+", default=list(CHANNELS),
+                        help="channels to include (default: LIM pro only)")
+    parser.add_argument("--out", type=Path, default=OUT)
+    args = parser.parse_args(argv)
+
+    rows, skipped = build(tuple(args.channels))
+    out = args.out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     with_rating = sum(1 for r in rows if r["rating"] is not None)
     with_multi = sum(1 for r in rows if r.get("multi") not in (None, "unknown"))
     print(f"rows={len(rows)} with_hltv_rating={with_rating} "
           f"with_demo_multi={with_multi} skipped={skipped}")
-    print(OUT)
+    print(out)
     return 0
 
 

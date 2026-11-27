@@ -49,11 +49,10 @@ from cs2archive.weapons import (
     weapon_tier,
 )
 
-_PRE_KILL_TICK_MARGIN = 320  # 5s floor before first kill (at 64 tick)
+_PRE_KILL_TICK_MARGIN = 256  # 4s before first kill (at 64 tick)
 _POST_KILL_TICK_MARGIN = 128  # 2s after last kill (at 64 tick)
 _POST_DEATH_TICK_MARGIN = 128  # 2s after POV death (at 64 tick)
 _POST_ROUND_END_TICKS = 128  # hold past round end (win banner / loss aftermath)
-_SHORT_TICK_DURATION = 1280  # 20s target total short length (20 * 64 tick)
 _CLUTCH_MIN_DURATION_TICKS = 640  # 10s of playing at a disadvantage for a clutch
 # CT clock expiry (and hostage-time equivalent). Surviving 1vX until the
 # timer hits zero is not a clutch.
@@ -107,10 +106,7 @@ def _one_kill_window(tick: int, rkills: list[dict] | None = None,
                      pov_sid: str | None = None) -> tuple[int, int]:
     end_tick = _extend_past_pov_death(
         tick + _POST_KILL_TICK_MARGIN, rkills, pov_sid, tick)
-    start_tick = min(
-        end_tick - _SHORT_TICK_DURATION,
-        tick - _PRE_KILL_TICK_MARGIN,
-    )
+    start_tick = tick - _PRE_KILL_TICK_MARGIN
     return start_tick, end_tick
 
 
@@ -1112,10 +1108,7 @@ def detect_shorts(
             ticks = sorted(k["tick"] for k in kills)
             end_tick = _extend_past_pov_death(
                 ticks[-1] + _POST_KILL_TICK_MARGIN, rkills, aid, ticks[-1])
-            start_tick = min(
-                end_tick - _SHORT_TICK_DURATION,
-                ticks[0] - _PRE_KILL_TICK_MARGIN,
-            )
+            start_tick = ticks[0] - _PRE_KILL_TICK_MARGIN
             punch_tags = _punch_up_tags(kills)
             shorts.append({
                 # Punch-up is its own type: ≥2 kills on lower-tier guns
@@ -1228,10 +1221,7 @@ def detect_shorts(
             ticks = sorted(k["tick"] for k in kills)
             end_tick = _extend_past_pov_death(
                 ticks[-1] + _POST_KILL_TICK_MARGIN, rkills, aid, ticks[-1])
-            start_tick = min(
-                end_tick - _SHORT_TICK_DURATION,
-                ticks[0] - _PRE_KILL_TICK_MARGIN,
-            )
+            start_tick = ticks[0] - _PRE_KILL_TICK_MARGIN
             shorts.append({
                 "short_type": "perfect_shots",
                 "pov_steam_id": aid,
@@ -1337,10 +1327,7 @@ def detect_shorts(
             ticks = sorted(k["tick"] for k in kills)
             end_tick = _extend_past_pov_death(
                 ticks[-1] + _POST_KILL_TICK_MARGIN, rk, aid, ticks[-1])
-            start_tick = min(
-                end_tick - _SHORT_TICK_DURATION,
-                ticks[0] - _PRE_KILL_TICK_MARGIN,
-            )
+            start_tick = ticks[0] - _PRE_KILL_TICK_MARGIN
             shorts.append({
                 "short_type": "1v3",
                 "pov_steam_id": aid,

@@ -33,6 +33,8 @@ MIN_CSDM = (3, 20, 0)
 # installing a new HLAE for a CS2 update. A CS2 newer than the top row hard-fails
 # with RENDER_CS2_UNPINNED so a game update never silently burns HLAE retries.
 CS2_MIN_HLAE: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = (
+    ((1, 42, 0, 1), (2, 193, 2)),  # HLAE 2.193.2 / AfxHookSource2 0.42.2, released 2026-11-24, explicitly "Adjusted to CS2 update (1.42.0.1)". Pending live verify.
+    ((1, 42, 0, 0), (2, 193, 1)),  # HLAE 2.193.1 / AfxHookSource2 0.42.1, released 2026-11-20 08:20Z, explicitly "Adjusted to CS2 update (1.42.0.0)". Pending live verify.
     ((1, 41, 9, 5), (2, 192, 10)),  # 2.192.10 still the newest upstream (2026-11-04 check); the .4->.5 gap assumed to move no hooked offsets, same pattern as .3->.4 (which verified live). Pending live verify.
     ((1, 41, 9, 4), (2, 192, 10)),  # 2.192.10 is still the newest upstream HLAE (2026-10-31 check); the .3->.4 gap moved no hooked offsets, same pattern as the .1->.2 pair. Verified live 2026-11-01 (one-round render: VERIFY-OK 95% weapon / 0% frozen).
     ((1, 41, 9, 3), (2, 192, 10)),  # Installed current hook; shared rig pin also recorded in CS2UtilArchive/config/hlae_for_cs2.json.

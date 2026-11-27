@@ -75,12 +75,33 @@ def _cf_reason(html: str, err: str | None = None) -> str | None:
     return None
 
 
-def _goto(page, url: str, timeout_ms: int = 60_000) -> tuple[str, str | None]:
+def _goto(page, url: str, timeout_ms: int = 60_000,
+          challenge_wait_ms: int = 45_000) -> tuple[str, str | None]:
+    """Navigate and give a Cloudflare interstitial time to clear itself.
+
+    The challenge is a JS interstitial: the first ``domcontentloaded`` is the
+    "just a moment" page, and the real document only arrives once the script
+    finishes. A fixed 2.5s wait read the interstitial every time and reported a
+    block that was about to resolve on its own. Poll instead, bounded — this is
+    a wait, not a retry loop, and it still returns the block reason if the
+    challenge never clears.
+    """
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-        page.wait_for_timeout(2500)
-        html = page.content()
-        return html, _cf_reason(html)
+        deadline = time.monotonic() + challenge_wait_ms / 1000.0
+        html, reason = "", None
+        while True:
+            try:
+                html = page.content()
+                reason = _cf_reason(html)
+            except Exception:
+                # The interstitial navigates itself; content() raises while that
+                # is in flight. Treat it as "still challenging" and keep polling.
+                reason = "navigating"
+            if reason is None or time.monotonic() >= deadline:
+                break
+            page.wait_for_timeout(1500)
+        return html, reason
     except Exception as e:
         msg = f"{type(e).__name__}: {e}"
         return "", _cf_reason("", msg) or msg
@@ -464,22 +485,35 @@ def apply_known_stages(rows: list[dict], known: dict[str, str]) -> int:
 
 
 def _rewrite_jsonl(path: Path, rows: list[dict]) -> None:
+    """Replace ``path`` with ``rows``, atomically.
+
+    The write goes to a sibling temp file and is then renamed over the target.
+    There is deliberately no in-place fallback: an interrupted in-place rewrite
+    truncates the store, and on 2026-11-08 a killed scrape left the probe file
+    as 12 MB of NUL bytes with only the last 15 rows readable. A rename that
+    cannot complete is retried three times and then raised — losing the ability
+    to write is recoverable, losing the store is not.
+    """
     tmp = path.with_suffix(".jsonl.tmp")
     with tmp.open("w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    try:
-        tmp.replace(path)
-    except PermissionError:
-        # Windows: another process (listener) holds the target open without
-        # share-delete; fall back to an in-place rewrite (same bytes).
-        with path.open("w", encoding="utf-8") as f:
-            for row in rows:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    last: Exception | None = None
+    for attempt in range(1, 4):
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            tmp.replace(path)
+            return
+        except PermissionError as exc:
+            # Windows: another process holds the target open without
+            # share-delete. Retry, then fail loudly rather than truncate.
+            last = exc
+            print(f"  [probe] rewrite attempt {attempt}/3 blocked: {exc}", flush=True)
+            time.sleep(0.5 * attempt)
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    raise RuntimeError(f"could not replace {path} after 3 attempts: {last}")
 
 
 def _fetch_missing_stages(

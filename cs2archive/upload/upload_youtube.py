@@ -334,6 +334,8 @@ def _record_publish_meta(
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
         actual = meta.get("publish_at_utc") or publish_at_utc_fallback
+        if not actual:
+            return          # unscheduled (public) upload: nothing to record
         meta["publish_at_utc"] = actual
         try:
             from zoneinfo import ZoneInfo
@@ -798,11 +800,13 @@ def main() -> None:
         privacy, thumbnail, tags, meta_path=meta_file_path,
         publish_at_utc=publish_at_utc,
     )
-    if publish_at_utc:
-        # Fresh upload: derive display fields from the response's actual
-        # publishAt (already in meta via upload_video). Resume case needs no
-        # call — upload_video recorded the session-committed time directly.
-        _record_publish_meta(meta_file_path, publish_tz, publish_at_utc)
+    # Recorded for EVERY upload, fresh or resumed. A resumed session returns no
+    # fresh publish_at_utc, but the insert response carried the session-committed
+    # publishAt, which upload_video stored as `publish_at_utc`. Guarding this
+    # call with `if publish_at_utc` left every resumed upload looking
+    # unscheduled in its own meta (KSCERATO Mirage, donk Ancient, ropz Mirage —
+    # 2026-11-16/17). _record_publish_meta is a no-op when nothing is scheduled.
+    _record_publish_meta(meta_file_path, publish_tz, publish_at_utc)
     if args.also_bilibili:
         try:
             _run_bilibili()

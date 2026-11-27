@@ -233,10 +233,16 @@ async def discover_good_povs(
     hours: int = DEFAULT_HOURS,
     count: int = 25,
     skip_youtube_demand: bool = True,
+    since: datetime | None = None,
 ) -> list[dict]:
-    """Scrape the lookback window and return unused watchable POVs (up to n)."""
+    """Scrape the lookback window and return unused watchable POVs (up to n).
+
+    ``since`` tiles the timeline across scrapes (see ``collect``); when absent
+    the window is [now-hours, now] as before.
+    """
     picks, _ = await discover_faceit_tracks(
-        n, hours=hours, count=count, skip_youtube_demand=skip_youtube_demand)
+        n, hours=hours, count=count, skip_youtube_demand=skip_youtube_demand,
+        since=since)
     return picks
 
 
@@ -246,6 +252,7 @@ async def discover_faceit_tracks(
     hours: int = DEFAULT_HOURS,
     count: int = 25,
     skip_youtube_demand: bool = True,
+    since: datetime | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """One scrape, two tracks: (solo POV picks, highlight lobby dicts).
 
@@ -272,6 +279,7 @@ async def discover_faceit_tracks(
         hours=hours, count=count, min_pros=2,
         perf_kd=1.5, perf_adr=100.0, perf_kills=30, perf_limit=120,
         today_only=False, exclude_today=False,
+        since=since,
     )
     today = datetime.now().strftime("%Y-%m-%d")
     good = [c for c in data["candidates"] if is_good_faceit_pov(c)]

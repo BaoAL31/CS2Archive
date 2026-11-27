@@ -44,11 +44,14 @@ def test_ready_hltv_queue_renders_before_discovery_and_persists_day_roll(monkeyp
     assert daemon._slots_left(state) == 1
 
 
-@pytest.mark.parametrize("blocked_by", ["live_hltv", "pipeline_lock", "daily_cap"])
+@pytest.mark.parametrize("blocked_by", ["pipeline_lock", "daily_cap"])
 def test_queue_guards_survive_the_ready_first_path(monkeypatch, tmp_path, blocked_by):
+    # The `live_hltv` case is gone with the FACEIT veto: the unified cross-stream
+    # ranking now decides queue order, so a live HLTV fixture no longer blocks a
+    # queued FACEIT card (see test_match_listener.test_queue_order_decides_*).
     monkeypatch.setattr(daemon, "ROOT", tmp_path)
     state = daemon.State(tmp_path / "listener.json")
-    card = "backlog/faceit/test.json" if blocked_by == "live_hltv" else "backlog/ready.json"
+    card = "backlog/ready.json"
     path = tmp_path / card
     path.parent.mkdir(parents=True)
     path.write_text("{}")

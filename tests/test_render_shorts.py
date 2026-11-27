@@ -256,19 +256,39 @@ def test_kill_feed_overlay_present_by_default():
 
 
 def test_kill_feed_overlay_positioned_top_right_of_canvas():
-    """Kill feed overlay must be at the top-right of the foreground footage."""
+    """Kill feed overlay sits at the top-right, inset by KILLFEED_MARGIN."""
     from cs2archive.shorts import render_shorts as rmod
     fc = _capture_filter_str()
     import re
     m = re.search(r"\[tmp\]\[pip\]overlay=(\d+):(\d+)", fc)
     assert m is not None, f"kill-feed overlay step not found:\n{fc}"
     ox, oy = (int(v) for v in m.groups())
-    expected_x = OUT_WIDTH - rmod.KILLFEED_CROP_W
-    assert ox == expected_x, f"kill feed overlay x={ox}, expected {expected_x}"
-    # scale=2.0 default -> fg is 1080x1215, centred -> top at y=352
+    pip_w, pip_h, _, _ = rmod._killfeed_crop_box(rmod._DEFAULT_SRC_WIDTH, rmod._DEFAULT_SRC_HEIGHT)
+    # pip_scale defaults to 1.0 on a direct call -> native crop size.
+    assert ox == OUT_WIDTH - pip_w - rmod.KILLFEED_MARGIN, f"kill feed overlay x={ox}"
     fg_h = round(round(OUT_WIDTH * 2.0) * rmod.SRC_HEIGHT / rmod.SRC_WIDTH)
-    expected_y = (OUT_HEIGHT - fg_h) // 2
-    assert oy == expected_y, f"kill feed overlay y={oy}, expected {expected_y}"
+    fg_top = (OUT_HEIGHT - fg_h) // 2
+    assert oy == (fg_top - pip_h) // 2, f"kill feed overlay y={oy}"
+    assert oy >= rmod.KILLFEED_MARGIN, "banner must not touch the canvas edge"
+
+
+def test_kill_feed_auto_scale_fits_inside_header_band():
+    """pip_scale=0 (the CLI default) keeps the banner inside the blurred band."""
+    from cs2archive.shorts import render_shorts as rmod
+    fc = _capture_filter_str(pip_scale=0.0)
+    import re
+    m = re.search(r"\[tmp\]\[pip\]overlay=(\d+):(\d+)", fc)
+    assert m is not None, f"kill-feed overlay step not found:\n{fc}"
+    ox, oy = (int(v) for v in m.groups())
+    sm = re.search(r"\[pip_src\]crop=\d+:\d+:\d+:\d+,scale=(\d+):(\d+)", fc)
+    assert sm is not None, f"auto scale must rescale the pip:\n{fc}"
+    sw, sh = (int(v) for v in sm.groups())
+    fg_h = round(round(OUT_WIDTH * 2.0) * rmod.SRC_HEIGHT / rmod.SRC_WIDTH)
+    fg_top = (OUT_HEIGHT - fg_h) // 2
+    assert oy >= rmod.KILLFEED_MARGIN
+    assert oy + sh <= fg_top, f"banner bottom {oy + sh} spills past band {fg_top}"
+    assert ox + sw <= OUT_WIDTH - rmod.KILLFEED_MARGIN
+    assert ox >= 0
 
 
 def test_kill_feed_can_be_disabled():
@@ -277,13 +297,31 @@ def test_kill_feed_can_be_disabled():
     assert "[pip]" not in fc, "kill feed present when disabled"
 
 
-def test_kill_feed_crop_constants_within_source():
-    """Kill feed crop stays within the 1920x1080 source and at top edge (y=0)."""
+def test_kill_feed_crop_box_covers_full_feed_at_every_capture_res():
+    """The crop box must contain a 5-entry feed at every capture resolution.
+
+    Measured feed extents (source pixels, right-anchored):
+      1800x1440 -> x 1461..1788, y 90..253 for 4 entries (42px pitch)
+      1920x1080 -> x 1655..1915, y 72..166 for 3 entries (33px pitch)
+    A 5th entry adds one pitch below the last one.
+    """
     from cs2archive.shorts import render_shorts as rmod
-    assert 0 < rmod.KILLFEED_CROP_X
-    assert rmod.KILLFEED_CROP_X + rmod.KILLFEED_CROP_W <= 1920
-    assert 0 <= rmod.KILLFEED_CROP_Y < 50
-    assert rmod.KILLFEED_CROP_H <= 200
+    cases = [
+        # (src_w, src_h, feed_left, feed_right, feed_top, pitch, entries)
+        (1800, 1440, 1461, 1788, 90, 42, 4),
+        (1920, 1080, 1655, 1915, 72, 33, 3),
+    ]
+    for src_w, src_h, left, right, top, pitch, entries in cases:
+        w, h, x, y = rmod._killfeed_crop_box(src_w, src_h)
+        assert x >= 0 and y >= 0
+        assert x + w <= src_w and y + h <= src_h
+        assert x <= left, f"{src_w}x{src_h}: crop x={x} clips feed left edge {left}"
+        assert x + w >= right, f"{src_w}x{src_h}: crop right {x + w} clips feed {right}"
+        assert y <= top, f"{src_w}x{src_h}: crop y={y} clips feed top {top}"
+        bottom = top + entries * pitch
+        assert y + h >= bottom, f"{src_w}x{src_h}: crop bottom {y + h} clips feed {bottom}"
+        # ...and still covers a full 5-entry feed.
+        assert y + h >= top + 5 * pitch, f"{src_w}x{src_h}: 5-entry feed clipped"
 
 
 def test_kill_feed_signature_kwarg():
@@ -365,7 +403,8 @@ def test_render_kill_feed_pip_uses_pre_renderer_constants():
         _render_kill_feed_pip(Path("src.mp4"), Path("kf.mp4"))
 
     fc = captured[0][captured[0].index("-vf") + 1]
-    assert f"crop={rmod.KILLFEED_CROP_W}:{rmod.KILLFEED_CROP_H}:{rmod.KILLFEED_CROP_X}:{rmod.KILLFEED_CROP_Y}" in fc
+    w, h, x, y = rmod._killfeed_crop_box(rmod._DEFAULT_SRC_WIDTH, rmod._DEFAULT_SRC_HEIGHT)
+    assert f"crop={w}:{h}:{x}:{y}" in fc
     assert "scale_cuda=" not in fc, "no rescaling in the pre-renderer"
 
 

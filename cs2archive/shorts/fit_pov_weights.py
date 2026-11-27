@@ -184,19 +184,27 @@ def label_views(row: dict) -> float:
 
 def sgd_epoch(rows, weights: dict, channel_bias: dict,
               *, alphas: dict, org_of=None) -> None:
+    """One pass of per-group SGD; ``channel_bias`` holds one intercept per channel.
+
+    The channel intercept is what makes a multi-channel fit comparable: LIM's
+    median POV does ~2300 views and CAL's ~100, so without a per-channel level
+    the pooled target is dominated by whichever channel uploads most.
+    """
     l2 = alphas.get("l2", 0.0)
+    channel_alpha = alphas.get("channel", 0.0)
     for row in rows:
         views = label_views(row)
         if views <= 0:
             continue
         feats = features_from_row(row)
+        channel = feats.get("_channel", "")
         pred = predict_log_views(feats, weights)
-        if alphas.get("channel"):
-            pred += channel_bias.get("single", 0.0)
+        if channel_alpha:
+            pred += channel_bias.get(channel, 0.0)
         err = math.log10(views) - pred
-        if alphas.get("channel"):
-            channel_bias["single"] = channel_bias.get("single", 0.0) \
-                + alphas["channel"] * err
+        if channel_alpha:
+            channel_bias[channel] = channel_bias.get(channel, 0.0) \
+                + channel_alpha * err
         if alphas.get("bias"):
             weights["bias"] += alphas["bias"] * err
         for group in GROUPS:
@@ -232,14 +240,15 @@ def match_key(row: dict) -> str:
     return f"{day}|{a}|{b}"
 
 
-def evaluate(rows, weights: dict) -> dict:
+def evaluate(rows, weights: dict, channel_bias: dict | None = None) -> dict:
     se_sum, ae_sum, n = 0.0, 0.0, 0
     preds, actual = [], []
     for row in rows:
         views = label_views(row)
         if views <= 0:
             continue
-        pred = predict_log_views(features_from_row(row), weights)
+        pred = predict_log_vpd(features_from_row(row), weights,
+                               channel_bias=channel_bias)
         label = math.log10(views)
         se_sum += (pred - label) ** 2
         ae_sum += abs(pred - label)
@@ -253,7 +262,8 @@ def evaluate(rows, weights: dict) -> dict:
             "spearman": spearman(preds, actual) if n >= 3 else 0.0}
 
 
-def evaluate_within_match(rows, weights: dict) -> dict:
+def evaluate_within_match(rows, weights: dict,
+                          channel_bias: dict | None = None) -> dict:
     """Pairwise / top-1 among same-day fixture POVs (listener's actual job)."""
     from collections import defaultdict
     groups: dict[str, list] = defaultdict(list)
@@ -270,7 +280,8 @@ def evaluate_within_match(rows, weights: dict) -> dict:
         if len(items) < 2:
             continue
         usable += 1
-        preds = [predict_log_views(features_from_row(r), weights) for r in items]
+        preds = [predict_log_vpd(features_from_row(r), weights,
+                                 channel_bias=channel_bias) for r in items]
         actual = [math.log10(label_views(r)) for r in items]
         if len(items) >= 3:
             spes.append(spearman(preds, actual))
@@ -324,29 +335,35 @@ EPOCHS = [6]
 
 
 def train_run(train, val, alphas: dict, max_epochs: int = 40,
-              patience: int = 5) -> tuple[dict, list, int, float]:
-    """SGD with early stopping on val MSE. Returns (weights, history,
-    best_epoch, best_mse). History holds per-epoch train/val MSE."""
+              patience: int = 5) -> tuple[dict, dict, list, int, float]:
+    """SGD with early stopping on val MSE.
+
+    Returns ``(weights, channel_bias, history, best_epoch, best_mse)``. The
+    channel intercepts are carried across epochs and returned: they used to be
+    reset every epoch and dropped, so the fitted weights were trained against
+    a prediction the served model could not reproduce.
+    """
     import copy
     weights = new_weights()
+    channel_bias: dict[str, float] = {}
     history: list[dict] = []
-    best: tuple[float, dict, int] | None = None
+    best: tuple[float, dict, dict, int] | None = None
     stale = 0
     for epoch in range(1, max_epochs + 1):
-        sgd_epoch(train, weights, {}, alphas=alphas)
-        train_mse = evaluate(train, weights)["mse"]
-        val_mse = evaluate(val, weights)["mse"]
+        sgd_epoch(train, weights, channel_bias, alphas=alphas)
+        train_mse = evaluate(train, weights, channel_bias)["mse"]
+        val_mse = evaluate(val, weights, channel_bias)["mse"]
         history.append({"epoch": epoch, "train_mse": train_mse,
                         "val_mse": val_mse})
         if best is None or val_mse < best[0] - 1e-6:
-            best = (val_mse, copy.deepcopy(weights), epoch)
+            best = (val_mse, copy.deepcopy(weights), dict(channel_bias), epoch)
             stale = 0
         else:
             stale += 1
         if stale >= patience:
             break
     assert best is not None
-    return best[1], history, best[2], best[0]
+    return best[1], best[2], history, best[3], best[0]
 
 
 REF_ALPHAS = {"player": 0.005, "org": 0.005, "map": 0.0,
@@ -383,11 +400,14 @@ def main() -> int:
             prior = json.loads(args.out.read_text(encoding="utf-8"))
             prior_w = prior.get("weights") or {}
             if prior_w:
+                prior_bias = prior.get("channel_bias") or {}
                 print("prior weights on new split:", flush=True)
-                _print_split("  prior val", evaluate(val, prior_w),
-                             evaluate_within_match(val, prior_w))
-                _print_split("  prior test", evaluate(test, prior_w),
-                             evaluate_within_match(test, prior_w))
+                _print_split("  prior val",
+                             evaluate(val, prior_w, prior_bias),
+                             evaluate_within_match(val, prior_w, prior_bias))
+                _print_split("  prior test",
+                             evaluate(test, prior_w, prior_bias),
+                             evaluate_within_match(test, prior_w, prior_bias))
         except (OSError, json.JSONDecodeError, TypeError):
             pass
 
@@ -396,28 +416,28 @@ def main() -> int:
     for scale in args.lr_scales:
         alphas = {k: (v * scale if k not in ("bias", "channel", "l2")
                        else v) for k, v in REF_ALPHAS.items()}
-        weights, history, epoch, mse = train_run(
+        weights, channel_bias, history, epoch, mse = train_run(
             train, val, alphas, max_epochs=args.max_epochs,
             patience=args.patience)
         append_run_log(run_log, {"model": "pov", "phase": "lr",
                                  "scale": scale, "epoch": epoch,
                                  "mse": mse, "history": history})
-        lr_results.append((mse, scale, epoch, weights, history))
+        lr_results.append((mse, scale, epoch, weights, channel_bias, history))
         print(f"  [lr] scale={scale:<5} stopped={epoch:<3} mse={mse:.4f}",
               flush=True)
     lr_results.sort(key=lambda t: t[0])
-    _, best_scale, best_epoch, _, _ = lr_results[0]
+    _, best_scale, best_epoch, _, _, _ = lr_results[0]
     print(f"  best lr scale={best_scale} epoch={best_epoch}", flush=True)
 
     ref = {k: (v * best_scale if k not in ("bias", "channel", "l2")
                else v) for k, v in REF_ALPHAS.items()}
 
     # Phase 2: ablations — drop each active group, add each inactive one.
-    def _run(tag: str, alphas: dict) -> tuple[tuple, float, dict]:
-        weights, _, epoch, mse = train_run(
+    def _run(tag: str, alphas: dict) -> tuple[tuple, float, dict, dict]:
+        weights, channel_bias, _, epoch, mse = train_run(
             train, val, alphas, max_epochs=args.max_epochs,
             patience=args.patience)
-        rank = evaluate_within_match(val, weights)
+        rank = evaluate_within_match(val, weights, channel_bias)
         key = (rank["pairwise_acc"], -mse)
         append_run_log(run_log, {"model": "pov", "phase": "ablate",
                                  "tag": tag, "epoch": epoch, "mse": mse,
@@ -425,30 +445,30 @@ def main() -> int:
         print(f"  [ablate] {tag:24s} stopped={epoch:<3} mse={mse:.4f} "
               f"pair={rank['pairwise_acc']:.3f}",
               flush=True)
-        return key, mse, weights
+        return key, mse, weights, channel_bias
 
-    full_key, full_mse, full_w = _run("full", dict(ref))
-    best = (full_key, dict(ref), full_w, "full")
+    full_key, full_mse, full_w, full_bias = _run("full", dict(ref))
+    best = (full_key, dict(ref), full_w, full_bias, "full")
     active = [g for g in GROUPS if ref.get(g, 0.0) > 0]
     for group in active:
         trial = dict(ref)
         trial[group] = 0.0
-        key, mse, weights = _run(f"drop-{group}", trial)
+        key, mse, weights, channel_bias = _run(f"drop-{group}", trial)
         if key > best[0]:
-            best = (key, trial, weights, f"drop-{group}")
+            best = (key, trial, weights, channel_bias, f"drop-{group}")
     inactive = [g for g in GROUPS if ref.get(g, 0.0) == 0.0]
     for group in inactive:
         trial = dict(ref)
         trial[group] = 0.005 * best_scale
-        key, mse, weights = _run(f"add-{group}", trial)
+        key, mse, weights, channel_bias = _run(f"add-{group}", trial)
         if key > best[0]:
-            best = (key, trial, weights, f"add-{group}")
+            best = (key, trial, weights, channel_bias, f"add-{group}")
 
-    _key, alphas, weights, tag = best
-    score = evaluate(val, weights)
-    test_score = evaluate(test, weights)
-    val_rank = evaluate_within_match(val, weights)
-    test_rank = evaluate_within_match(test, weights)
+    _key, alphas, weights, channel_bias, tag = best
+    score = evaluate(val, weights, channel_bias)
+    test_score = evaluate(test, weights, channel_bias)
+    val_rank = evaluate_within_match(val, weights, channel_bias)
+    test_rank = evaluate_within_match(test, weights, channel_bias)
 
     payload = {"alphas": alphas, "ablation": tag, "val": score,
                "test": test_score, "val_within_match": val_rank,
@@ -456,13 +476,19 @@ def main() -> int:
                "split": {"train": len(train), "val": len(val),
                          "test": len(test)},
                "weights": weights,
-               "method": "log10(plateau_views) = bias + groups; "
-                         "plateau = views * 21 / min(age, 21); LIM pro"}
+               "channel_bias": channel_bias,
+               "method": "log10(plateau_views) = bias + groups + channel; "
+                         "plateau = views * 21 / min(age, 21)"}
     args.out.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     print(f"BEST ablation={tag}", flush=True)
     _print_split("val", score, val_rank)
     _print_split("test", test_score, test_rank)
     print(f"alphas={alphas}", flush=True)
+    if channel_bias:
+        print("channel_bias:", flush=True)
+        for name, value in sorted(channel_bias.items(), key=lambda kv: -kv[1]):
+            print(f"  {str(name):32s} {value:+.3f}  (~{10 ** value:.2f}x)",
+                  flush=True)
     for group in GROUPS:
         items = sorted(weights[group].items(), key=lambda kv: -kv[1])[:6]
         shown = [item for item in items if abs(item[1]) > 1e-9]

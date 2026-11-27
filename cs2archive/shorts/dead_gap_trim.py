@@ -7,6 +7,15 @@ Rule: for every consecutive kill pair whose gap >= GAP_MIN, cut the middle —
 keep KEEP_AFTER_KILL after the previous kill, resume RESUME_BEFORE_KILL
 before the next kill — and join with a crossfade.
 
+The constants are tuned for Shorts, not for long-form: a Short is 10-25s, so
+8s of nothing is already a third of the budget and a cut has to leave ~4s, not
+15s. The old 30/5/10 tuning was a cliff — zorte's Ancient ace has a 29.09s
+hole that scored zero treatment while a 30.01s hole would have lost 15s — and
+even when it fired it kept 15s of dead air per gap. Anything the detector
+windows as one continuous span from first kill to last kill lands here; the
+structural fix is kill-anchored windows (see cs2archive/pov/hook_plan.py),
+which produce no dead air to trim.
+
 Reads kill timestamps from the short's short_timeline.json (kill_ticks +
 start_tick/end_tick at 64 tick), maps to video time via output duration.
 
@@ -26,9 +35,9 @@ import sys
 from pathlib import Path
 
 
-GAP_MIN = 30.0        # dead gap threshold (s)
-KEEP_AFTER_KILL = 5.0 # keep N s after previous kill
-RESUME_BEFORE_KILL = 10.0  # resume N s before next kill
+GAP_MIN = 8.0         # dead gap threshold (s)
+KEEP_AFTER_KILL = 1.5 # keep N s after previous kill
+RESUME_BEFORE_KILL = 2.5  # resume N s before next kill
 FADE_DUR = 1.0        # crossfade (dissolve) duration at each join
 
 

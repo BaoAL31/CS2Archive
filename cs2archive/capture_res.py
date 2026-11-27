@@ -24,15 +24,17 @@ desktop, or the POV's aspect ratio is lost.
 
 from __future__ import annotations
 
-# Highest capture height this machine can render (desktop height, 1080p here).
-# Width follows from the aspect ratio and may exceed the desktop width — CS2
-# renders the requested backbuffer regardless of how much of it is on screen.
+# Fallback caps, used ONLY when the desktop cannot be measured. The real caps
+# are the desktop itself, clamped to the 2560x1440 export target: capturing the
+# export size natively means concat has nothing to upscale (no resample, no
+# softness, and a much cheaper step), while capturing BEYOND it would only be
+# downscaled again — wasted GPU time.
 CAPTURE_MAX_HEIGHT = 1080
-
-# Hard ceiling on the derived width. The desktop width is the safe bound: the
-# height clamp is proven (see below), a width clamp is not, and a too-wide
-# request would risk the mirror-image failure (width clamped, height kept).
 CAPTURE_MAX_WIDTH = 1920
+
+# Upload/export target (concat_rounds FINAL). Capture never exceeds it.
+EXPORT_MAX_HEIGHT = 1440
+EXPORT_MAX_WIDTH = 2560
 
 # Fallback when the POV has no aspect ratio on record.
 DEFAULT_ASPECT = "16:9"
@@ -105,10 +107,11 @@ def capture_size_for_aspect(
 ) -> tuple[int, int]:
     """Highest even WxH for ``aspect`` that this machine can render.
 
-    Height is the smaller of ``max_height`` (default: desktop height) and
-    ``CAPTURE_MAX_HEIGHT``; width follows. If the derived width busts
-    ``max_width`` (default: desktop width) the pair is scaled down together so
-    the ratio is preserved.
+    Height is the smaller of ``max_height`` (default: desktop height) and the
+    export height (1440); width follows. If the derived width busts ``max_width``
+    (default: desktop width, capped at the export width) the pair is scaled down
+    together so the ratio is preserved. On a 1440p display a 16:9 POV captures
+    at the 2560x1440 export size, so concat has nothing to upscale.
     """
     if isinstance(aspect, (int, float)):
         ar = float(aspect)
@@ -118,12 +121,15 @@ def capture_size_for_aspect(
         ar = parse_aspect(DEFAULT_ASPECT)  # type: ignore[assignment]
 
     # Height is the binding constraint: above the desktop HLAE clamps it and
-    # keeps the requested width, silently changing the aspect ratio.
-    limit_h = min(int(max_height or desktop_height()), CAPTURE_MAX_HEIGHT)
+    # keeps the requested width, silently changing the aspect ratio. The ceiling
+    # is the SMALLER of the desktop and the export target, so a 1440p display
+    # captures 1440p natively (concat then skips the upscale entirely) and a
+    # 1080p display keeps today's behaviour.
+    limit_h = min(int(max_height or desktop_height()), EXPORT_MAX_HEIGHT)
     h = limit_h if limit_h >= 600 else CAPTURE_MAX_HEIGHT
     w = int(round(h * ar))
 
-    limit_w = int(max_width or min(desktop_width(), CAPTURE_MAX_WIDTH))
+    limit_w = min(int(max_width or desktop_width()), EXPORT_MAX_WIDTH)
     if w > limit_w:
         w = limit_w
         h = int(round(w / ar))

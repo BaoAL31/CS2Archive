@@ -1106,6 +1106,14 @@ def _check_nvenc() -> None:
 
 
 def main() -> None:
+    from cs2archive.safe_stdio import safe_stdio
+    from cs2archive.keep_awake import assert_awake
+
+    safe_stdio()
+    # The machine must not enter Modern Standby mid-render: a suspended session
+    # froze CS2/the encoder and killed a 3-hour run (2026-11-13). Away mode keeps
+    # the system awake while still allowing the display to be off.
+    assert_awake()
     parser = argparse.ArgumentParser(description="Render POV rounds in batches")
     parser.add_argument("demo", help="Path to .dem file")
     parser.add_argument("steam_id", help="Steam64 ID")

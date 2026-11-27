@@ -35,6 +35,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Hide this wrapper's own console window. The wrapper is launched as
+# `cmd.exe /c cd /d ... && powershell run_listener.ps1`, which allocates a
+# visible console; every restart closes and reopens it, so the window flashes on
+# the desktop. The daemon already transcribes everything to
+# .listener/listener.log, so nothing is lost by hiding it. Opt back in with
+# CS2ARCHIVE_SHOW_CONSOLE=1 (same switch cs2archive/__init__.py honours).
+if ($env:CS2ARCHIVE_SHOW_CONSOLE -notin @("1", "true", "yes")) {
+    try {
+        $sig = @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@
+        $win32 = Add-Type -MemberDefinition $sig -Name "ConsoleWindow" -Namespace "Cs2Archive" -PassThru
+        $hwnd = $win32::GetConsoleWindow()
+        if ($hwnd -ne [IntPtr]::Zero) { [void]$win32::ShowWindow($hwnd, 0) }
+    } catch {
+        Write-Warning ("Could not hide listener console: {0}" -f $_)
+    }
+}
+
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Python = "C:\Users\jembo\anaconda3\envs\cs2archive\python.exe"
 $Args = @(

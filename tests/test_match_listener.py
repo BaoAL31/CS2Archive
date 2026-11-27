@@ -208,12 +208,13 @@ def test_auto_event_without_notable_results_yields_nothing(monkeypatch, tmp_path
     assert daemon.auto_event([]) == ("", None)
 
 
-def test_gate_the_pool_before_the_per_match_pick(monkeypatch, tmp_path: Path):
-    """An unproven top-rated card must lose to an eligible card, not the match.
+def test_unproven_pov_is_queued_not_dropped(monkeypatch, tmp_path: Path):
+    """The retired star gate no longer empties a match's pool.
 
-    Regression: the demand gate used to run AFTER select_best_card, so
-    dropping the best card (tN1R Mirage r=2.06, no sample evidence) also
-    threw away the eligible runner-up (m0NESY Mirage r=1.46).
+    It used to filter here and discarded 90% of the card pool (219 of 2260
+    cards, 8 of 143 players) on a signal with no player-level predictive
+    power (``eval_stars``: spearman +0.04, p=0.89). The pool now survives
+    intact and the pick is made by rank.
     """
     import cs2archive.listener.daemon as daemon
 
@@ -237,10 +238,12 @@ def test_gate_the_pool_before_the_per_match_pick(monkeypatch, tmp_path: Path):
                   slug, "Falcons", "Spirit", "ESL Pro League Season 24")
     pool = daemon._match_card_pool(match)
     assert len(pool) == 2
-    keep = set(daemon._star_gate_cards([p for p, _ in pool], match))
-    gated = [(p, m) for p, m in pool if p in keep]
-    picked = daemon._candidate_cards(match, pool=gated)
-    assert picked == ["backlog/%s/high/runner-up.json" % slug]
+    # Visibility only: logging the old verdict must not narrow the pool.
+    daemon._log_pool(match, pool)
+    assert len(pool) == 2
+    picked = daemon._candidate_cards(match, pool=pool)
+    assert len(picked) == 1
+    assert picked[0] in {p for p, _ in pool}
 
 
 def test_parse_top_twenty_teams():
@@ -618,7 +621,8 @@ def test_faceit_window_stretches_over_render_blocked_gap():
     assert _faceit_window_hours("bad", now) == 1
     assert _faceit_window_hours((now - timedelta(minutes=20)).isoformat(), now) == 1
     assert _faceit_window_hours((now - timedelta(hours=4)).isoformat(), now) == 5
-    assert _faceit_window_hours((now - timedelta(hours=30)).isoformat(), now) == 24
+    assert _faceit_window_hours((now - timedelta(hours=30)).isoformat(), now) == 31
+    assert _faceit_window_hours((now - timedelta(days=9)).isoformat(), now) == 72
 
 
 def test_prune_keeps_one_faceit_card_per_match(tmp_path: Path, monkeypatch):
@@ -655,8 +659,8 @@ def test_prune_keeps_one_faceit_card_per_match(tmp_path: Path, monkeypatch):
     assert players == {"donk", "ropz", "sh1ro"}
 
 
-def test_star_gate_keeps_only_proven_povs(tmp_path: Path, monkeypatch):
-    """Cherry-pick, do not queue every rating >= 1.0 POV (FACEIT rule)."""
+def test_star_gate_ranks_instead_of_dropping(tmp_path: Path, monkeypatch):
+    """The star is a tiebreak now, so an unproven POV still competes."""
     import cs2archive.listener.daemon as daemon
 
     monkeypatch.setattr(daemon, "ROOT", tmp_path)
@@ -680,7 +684,12 @@ def test_star_gate_keeps_only_proven_povs(tmp_path: Path, monkeypatch):
     match = Match(match_id="2398725", url="https://www.hltv.org/matches/1/x",
                   slug="x", team1="spirit", team2="parivision", event="ESL")
 
-    assert daemon._star_gate_cards(paths, match) == [paths[0]]
+    pool = [(rel, json.loads((tmp_path / rel).read_text(encoding="utf-8")))
+            for rel in paths]
+    daemon._log_pool(match, pool)
+    # Both cards survive; the pick is a ranking decision, not a filter.
+    assert len(pool) == 2
+    assert daemon._candidate_cards(match, pool=pool) == [paths[0]]
 
 
 def test_star_gate_normalises_hltv_padded_nicks(monkeypatch):
@@ -700,8 +709,12 @@ def test_star_gate_normalises_hltv_padded_nicks(monkeypatch):
     assert daemon._star_eligible(" \u200bmagixx ")[0] is False
 
 
-def test_star_gate_fails_closed_without_demand_payload(tmp_path: Path, monkeypatch):
-    """A dead star refresh must narrow the gate, never widen it."""
+def test_dead_demand_payload_does_not_empty_the_queue(tmp_path: Path, monkeypatch):
+    """A dead star refresh must not block rendering any more.
+
+    The old gate failed closed, so a stale payload narrowed the gate to
+    nothing. The star is a tiebreak now, so the card still gets picked.
+    """
     import cs2archive.listener.daemon as daemon
 
     monkeypatch.setattr(daemon, "ROOT", tmp_path)
@@ -724,7 +737,8 @@ def test_star_gate_fails_closed_without_demand_payload(tmp_path: Path, monkeypat
     match = Match(match_id="1", url="https://www.hltv.org/matches/1/x", slug="x",
                   team1="spirit", team2="parivision", event="ESL")
 
-    assert daemon._star_gate_cards([rel], match) == []
+    pool = [(rel, json.loads(path.read_text(encoding="utf-8")))]
+    assert daemon._candidate_cards(match, pool=pool) == [rel]
 
 
 def test_indexed_team_tolerates_the_glued_event_suffix():
@@ -788,7 +802,7 @@ def test_faceit_scrape_queues_whatever_quality_passes_up_to_room(
     ]
     scraped: dict = {}
 
-    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True):
+    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True, since=None):
         scraped["n"] = n
         return (list(picks), [])
 
@@ -824,7 +838,7 @@ def test_faceit_scrape_respects_remaining_room(monkeypatch, tmp_path: Path):
     _daily(state)["completed"] = ["backlog/faceit/2026-09-29/high/done.json"]
     scraped: dict = {}
 
-    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True):
+    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True, since=None):
         scraped["n"] = n
         return ([], [])
 
@@ -853,7 +867,7 @@ def test_faceit_upload_respawn_dead_console_only(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(ml, "_start_upload_after_pipeline",
                         lambda c, dry: spawned.append(c))
 
-    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True):
+    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True, since=None):
         return ([], [])
 
     monkeypatch.setattr(ml, "discover_faceit_tracks", fake_discover)
@@ -886,7 +900,7 @@ def test_faceit_upload_respawn_respects_spawn_cap(monkeypatch, tmp_path: Path):
     }
     spawned: list[str] = []
 
-    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True):
+    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True, since=None):
         return ([], [])
 
     monkeypatch.setattr(ml, "discover_faceit_tracks", fake_discover)
@@ -908,7 +922,7 @@ def test_faceit_dry_run_scrapes_nothing_and_keeps_cooldown(
     daily["faceit_queued"] = [card]
     scraped: dict = {}
 
-    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True):
+    async def fake_discover(n=0, *, hours=0, count=25, skip_youtube_demand=True, since=None):
         scraped["n"] = n
         return ([], [])
 
@@ -961,26 +975,32 @@ QUEUED_FACEIT = "backlog/faceit/2026-10-11/high/donk-dust2-team-a-vs-team-b-dust
 QUEUED_HLTV = "backlog/2398755-mouz-vs-spirit-esl-pro-league-season-24/high/donk-mirage-2398755.json"
 
 
-def test_faceit_card_never_preempts_an_hltv_window(monkeypatch):
+def test_queue_order_decides_not_the_hltv_window(monkeypatch):
+    """The FACEIT veto is gone: the unified ranking orders both streams.
+
+    ``cs2archive.selection`` measured pug and tournament POVs at comparable views
+    (LIM 2348 vs 2010, EDCS 342 vs 332, imfcnd 15866 vs 11393), so holding every
+    FACEIT card whenever an HLTV fixture was live or within 12h was not justified
+    — it stopped FACEIT rendering entirely from 2026-11-16 to 18. The queue order,
+    z-scored across streams, decides instead.
+    """
     import cs2archive.listener.daemon as daemon
 
-    # FACEIT sorts first in the queue; during the HLTV window the HLTV card runs.
-    assert daemon._next_card([QUEUED_FACEIT, QUEUED_HLTV], hltv_busy=True) == QUEUED_HLTV
-    # Outside the window FACEIT is first-class again.
+    assert daemon._next_card([QUEUED_FACEIT, QUEUED_HLTV], hltv_busy=True) == QUEUED_FACEIT
     assert daemon._next_card([QUEUED_FACEIT, QUEUED_HLTV], hltv_busy=False) == QUEUED_FACEIT
 
 
-def test_faceit_only_queue_is_held_during_the_hltv_window():
+def test_faceit_only_queue_is_eligible_during_the_hltv_window():
     import cs2archive.listener.daemon as daemon
 
-    assert daemon._next_card([QUEUED_FACEIT], hltv_busy=True) is None
+    assert daemon._next_card([QUEUED_FACEIT], hltv_busy=True) == QUEUED_FACEIT
     assert daemon._next_card([], hltv_busy=False) is None
 
 
-def test_no_hltv_window_means_no_faceit_polling(tmp_path: Path):
+def test_faceit_polls_regardless_of_the_hltv_window(tmp_path: Path):
     state = State(tmp_path / "listener.json")
-    assert should_poll_faceit(state)                      # slots free, outside a window
-    assert not should_poll_faceit(state, hltv_busy=True)  # a match is live/within 12h
+    assert should_poll_faceit(state)                      # slots free
+    assert should_poll_faceit(state, hltv_busy=True)      # a live fixture no longer vetoes
 
 
 def test_listener_exits_after_three_consecutive_poll_failures(monkeypatch, tmp_path: Path):

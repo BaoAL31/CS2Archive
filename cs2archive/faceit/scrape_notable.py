@@ -287,7 +287,8 @@ async def collect(*, hours: int, count: int, min_pros: int,
                   perf_kd: float, perf_adr: float, perf_kills: int,
                   perf_limit: int, today_only: bool = False,
                   exclude_today: bool = False,
-                  as_of: datetime | None = None) -> dict:
+                  as_of: datetime | None = None,
+                  since: datetime | None = None) -> dict:
     """Scrape notable FACEIT matches and score every Recognised-Pro line.
 
     Returns a dict for reporting / reuse:
@@ -319,7 +320,12 @@ async def collect(*, hours: int, count: int, min_pros: int,
         match_fids: dict[str, dict[str, str]] = {}  # mid -> {faceit_id: nick}
         match_meta: dict[str, dict] = {}
         now = as_of or datetime.now()
-        cutoff = now - timedelta(hours=hours)
+        # `since` tiles the timeline across scrapes: each scrape covers
+        # [since, now] measured from the LAST scrape, so consecutive windows
+        # cannot leave gaps. With the old now-anchoring, the 13:00 scrape on
+        # 2026-11-18 covered 12:00-13:00, the 13:15 scrape 12:15-13:15, and the
+        # 11:16 m0NESY game behind both was never seen by any scrape.
+        cutoff = since or (now - timedelta(hours=hours))
         today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         if today_only:
             cutoff = today_start

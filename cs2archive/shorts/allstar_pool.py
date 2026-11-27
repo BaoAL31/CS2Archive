@@ -235,14 +235,15 @@ def oldest_headline_date(html: str) -> date | None:
     Pagination stops on this: HLTV lists results newest-first, so once a page's
     oldest group is older than the window start there is nothing further back
     worth fetching.
+
+    Every ``.results-holder`` is scanned, not just the first: the default
+    ``/results`` view opens with a "Featured results" holder that carries no
+    dated headline, and reading only that one made every page look undated.
     """
     soup = BeautifulSoup(html, "lxml")
-    holder = soup.select_one(".results-holder")
-    if holder is None:
-        return None
     dates = [
         parse_results_headline_date(node.get_text(" ", strip=True))
-        for node in holder.select(".standard-headline")
+        for node in soup.select(".results-holder .standard-headline")
     ]
     known = [stamp for stamp in dates if stamp is not None]
     return min(known) if known else None
@@ -264,43 +265,48 @@ def parse_results_matches(
     dump), so filtering uses the on-page ``.standard-headline`` groups.
     """
     soup = BeautifulSoup(html, "lxml")
-    holder = soup.select_one(".results-holder")
+    # Every holder, not just the first: the default /results view opens with a
+    # "Featured results" holder (a handful of matches, no dated headline) ahead
+    # of the real one. Reading only the first holder saw 4 matches per page and
+    # made the fortnight window look empty.
+    holders = soup.select(".results-holder")
     found: list[dict] = []
     seen: set[str] = set()
-    if holder is not None:
-        headline_date: date | None = None
-        for node in holder.descendants:
-            if not getattr(node, "name", None):
-                continue
-            classes = node.get("class") or []
-            if "standard-headline" in classes:
-                headline_date = parse_results_headline_date(node.get_text(" ", strip=True))
-                continue
-            if node.name != "div" or "result-con" not in classes:
-                continue
-            # Featured results (and any block with no parseable date) are the
-            # live dump's latest completed matches; only dated headlines
-            # outside on_dates are skipped.
-            if on_dates is not None and headline_date is not None and headline_date not in on_dates:
-                continue
-            link = node.select_one('a[href*="/matches/"]')
-            if link is None:
-                continue
-            hit = MATCH_HREF.search(link.get("href") or "")
-            if not hit:
-                continue
-            mid, slug = hit.group(1), hit.group(2)
-            if mid in seen:
-                continue
-            seen.add(mid)
-            event_node = node.select_one(".event-name")
-            found.append({
-                "match_id": mid,
-                "slug": slug,
-                "url": urljoin(base_url, link["href"]),
-                "event": event_node.get_text(" ", strip=True) if event_node else "",
-                "result_date": headline_date.isoformat() if headline_date else None,
-            })
+    if holders:
+        for holder in holders:
+            headline_date: date | None = None
+            for node in holder.descendants:
+                if not getattr(node, "name", None):
+                    continue
+                classes = node.get("class") or []
+                if "standard-headline" in classes:
+                    headline_date = parse_results_headline_date(node.get_text(" ", strip=True))
+                    continue
+                if node.name != "div" or "result-con" not in classes:
+                    continue
+                # Featured results (and any block with no parseable date) are the
+                # live dump's latest completed matches; only dated headlines
+                # outside on_dates are skipped.
+                if on_dates is not None and headline_date is not None and headline_date not in on_dates:
+                    continue
+                link = node.select_one('a[href*="/matches/"]')
+                if link is None:
+                    continue
+                hit = MATCH_HREF.search(link.get("href") or "")
+                if not hit:
+                    continue
+                mid, slug = hit.group(1), hit.group(2)
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                event_node = node.select_one(".event-name")
+                found.append({
+                    "match_id": mid,
+                    "slug": slug,
+                    "url": urljoin(base_url, link["href"]),
+                    "event": event_node.get_text(" ", strip=True) if event_node else "",
+                    "result_date": headline_date.isoformat() if headline_date else None,
+                })
         return found
     for link in soup.select('a[href*="/matches/"]'):
         hit = MATCH_HREF.search(link.get("href") or "")
@@ -373,6 +379,7 @@ def scrape_recent(
     max_matches: int = 0,
     headed: bool = False,
     abort_after_cf: int = 5,
+    backfill_dates: bool = False,
     now: datetime | None = None,
 ) -> dict:
     """Scrape matches completed in the last ``days`` days (default 14).
@@ -380,6 +387,12 @@ def scrape_recent(
     Never re-fetches a match page already in the probe store, so re-covering
     the whole fortnight every run costs only the new fixtures. ``/results`` is
     paginated because two weeks of pro matches do not fit on one page.
+
+    ``backfill_dates`` re-fetches rows that carry no ``match_date`` — the field
+    the eligibility cap needs. Rows written before the scraper recorded it are
+    otherwise skipped forever and every one of their clips is dropped as
+    undated. One-shot and operator-invoked: it is not a retry loop, and a row
+    whose match page still yields no date simply stays undated.
     """
     from cloakbrowser import launch_persistent_context
 
@@ -393,6 +406,12 @@ def scrape_recent(
     base = settings.hltv_base_url.rstrip("/")
     window_start, on_dates = scrape_dates(days, now=now)
     done = _load_done(out)
+    if backfill_dates:
+        dated = {
+            str(row.get("match_id")) for row in load_probe_rows(out)
+            if row.get("match_date")
+        }
+        done &= dated
     stats = {
         "window_days": days,
         "window_start": window_start.isoformat(),
@@ -705,7 +724,16 @@ def eligible_clips(
             views = history[-1]["views"] if history else clip.get("views")
             if views is None:
                 continue
-            age_hours = round((now - published).total_seconds() / 3600.0, 1) if published else None
+            # Age must be measured at the moment the views were READ, not at
+            # generation time. Dividing a Nov-8 view count by its Nov-11 age
+            # understates the rate, and by a different amount per clip
+            # depending on how stale its observation is — which reordered the
+            # shortlist (PR read 15.8h after publication scored 694/h against
+            # Techno's 39.1h at 2072/h; recomputed at observation time it is
+            # PR 4161/h vs Techno 3820/h).
+            observed = _stamp(history[-1]["observed_at"]) if history else _stamp(clip.get("observed_at"))
+            age_hours = (round((observed - published).total_seconds() / 3600.0, 1)
+                         if published and observed else None)
             # Two different numbers, both honest:
             #   views_per_hour        — lifetime average, views over the clip's
             #                           real age. Available from one snapshot
@@ -762,6 +790,8 @@ def main() -> int:
                     help="Fixed scrape window in days (default 14; re-covered every run)")
     ap.add_argument("--limit", type=int, default=0, help="Cap the printed pool")
     ap.add_argument("--max-matches", type=int, default=0, help="Cap matches per pass")
+    ap.add_argument("--backfill-dates", action="store_true",
+                    help="Re-fetch rows that carry no match_date (one-shot repair)")
     ap.add_argument("--sleep", type=float, default=2.0)
     ap.add_argument("--headed", action="store_true")
     ap.add_argument("--out", type=Path, default=PROBE)
@@ -775,7 +805,7 @@ def main() -> int:
     if args.scrape:
         stats = scrape_recent(args.scrape_days, out=args.out, snapshots=args.snapshots,
                               sleep=args.sleep, max_matches=args.max_matches,
-                              headed=args.headed)
+                              headed=args.headed, backfill_dates=args.backfill_dates)
         print(json.dumps({"scrape": stats}))
     if args.refresh:
         stats = refresh_views(args.days, out=args.out, snapshots=args.snapshots,

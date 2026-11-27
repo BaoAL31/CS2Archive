@@ -102,6 +102,50 @@ def youtube_match_ids_for(nicks: set[str]) -> dict[str, list[str]]:
     return found
 
 
+async def _resolve_by_nickname(client, records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Second chance for players the by-Steam64 index misses.
+
+    ``/players?game=cs2&game_player_id=<steam>`` answers "not linked" for some
+    accounts that ARE linked: ksloks' profile carries that exact Steam64 as
+    ``games.cs2.game_player_id`` (elo 3247) while the by-Steam query 404s.
+    The nickname search is only a CANDIDATE generator — the Steam64 on the
+    fetched profile is the verification, so a look-alike nickname cannot be
+    accepted. Returns (resolved, still_missing).
+    """
+    resolved: list[dict] = []
+    still: list[dict] = []
+    for rec in records:
+        nick = rec["nickname"]
+        steam_id = str(rec["steam_id"])
+        try:
+            payload = await client._request(
+                "GET", "/search/players", params={"nickname": nick, "game": "cs2"})
+        except Exception as exc:  # noqa: BLE001 - API shape/rate limit: skip, never guess
+            print(f"  [MISS]  {nick} nickname search failed ({exc})")
+            still.append(rec)
+            continue
+        hit = None
+        for item in (payload or {}).get("items") or []:
+            player_id = str(item.get("player_id") or "")
+            if not player_id:
+                continue
+            profile = await client.get_player(player_id) or {}
+            games = (profile.get("games") or {}).get("cs2") or {}
+            if str(games.get("game_player_id") or "") != steam_id:
+                continue
+            hit = (player_id, str(profile.get("nickname") or item.get("nickname") or ""))
+            break
+        if hit:
+            player_id, live_nick = hit
+            apply_faceit(rec, player_id, live_nick, "nickname_steam_verified")
+            resolved.append(rec)
+            print(f"  [NICK]  {nick} -> {player_id} ({live_nick}) steam-verified")
+        else:
+            still.append(rec)
+            print(f"  [MISS]  {nick} nickname search found no steam64 match")
+    return resolved, still
+
+
 def _pick_roster_player(roster: list[dict], nick: str, steam_id: str) -> dict | None:
     nick_cf = nick.casefold()
     steam_hits = [p for p in roster if steam_id and p["steam_id"] == steam_id]
@@ -143,6 +187,11 @@ async def backfill(*, dry_run: bool) -> None:
             else:
                 leftover.append(rec)
                 print(f"  [MISS]  {nick} steam {steam_id} not linked")
+
+        if leftover:
+            print(f"\nNickname search (steam64-verified) for {len(leftover)} leftover(s)")
+            got, leftover = await _resolve_by_nickname(client, leftover)
+            filled.extend((r["nickname"], "nickname_steam_verified") for r in got)
 
         if leftover:
             print(f"\nYouTube match fallback for {len(leftover)} leftover(s)")

@@ -50,15 +50,20 @@ def test_4k_detected():
     assert s["short_type"] == "4k"
     assert s["pov_steam_id"] == "A"
     assert s["pov_nick"] == "Unknown"
-    assert s["start_tick"] == 680  # 5s floor (320 ticks) before first kill
+    assert s["start_tick"] == 744  # 4s (256 ticks) before first kill
     assert s["end_tick"] == 4128  # 2s padding (128 ticks) after last kill
     assert s["kill_ticks"] == [1000, 2000, 3000, 4000]
     assert [k["tick"] for k in timeline["kills"]] == [1000, 2000, 3000, 4000]
     assert timeline["kills"][0]["attacker_steam_id"] == "A"
 
 
-def test_4k_dynamic_prekill_caps_at_20s():
-    """Tight multikill: pre-kill stretches to the 20s target (1280 ticks)."""
+def test_4k_tight_burst_keeps_the_short_prekill():
+    """Tight multikill: no target duration, so the window stays as short as the kills.
+
+    The old 20s target stretched a 5s burst back to 20s of the POV holding an
+    angle. Shorter is better for Shorts, so the pre-kill margin is now the only
+    thing setting the start.
+    """
     kill_events = [
         {"tick": 1000, "round": 1, "attacker_sid": "A", "victim_sid": "B", "weapon": "ak47", "victim_weapon": "ak47"},
         {"tick": 1100, "round": 1, "attacker_sid": "A", "victim_sid": "C", "weapon": "ak47", "victim_weapon": "ak47"},
@@ -72,12 +77,12 @@ def test_4k_dynamic_prekill_caps_at_20s():
     )
     s = result["shorts"][0]
     assert s["end_tick"] == 1300 + 128 == 1428
-    assert s["start_tick"] == s["end_tick"] - 1280 == 148
-    assert s["start_tick"] < 1000  # pre-kill is dynamic, much longer than 5s floor
+    assert s["start_tick"] == 1000 - 256 == 744
+    assert s["end_tick"] - s["start_tick"] == 684  # 10.7s, not the old 20s
 
 
-def test_4k_prekill_never_below_5s():
-    """Long multikill: pre-kill floors at 5s (320 ticks), short runs longer than 30s."""
+def test_4k_prekill_is_a_flat_margin():
+    """Long multikill: the pre-kill margin is flat, never stretched."""
     kill_events = [
         {"tick": 1000, "round": 1, "attacker_sid": "A", "victim_sid": "B", "weapon": "ak47", "victim_weapon": "ak47"},
         {"tick": 2000, "round": 1, "attacker_sid": "A", "victim_sid": "C", "weapon": "ak47", "victim_weapon": "ak47"},
@@ -90,8 +95,8 @@ def test_4k_prekill_never_below_5s():
         round_starts=[(500, 1)],
     )
     s = result["shorts"][0]
-    assert s["start_tick"] == 1000 - 320 == 680
-    assert s["end_tick"] - s["start_tick"] > 1920  # cannot fit 30s, floor wins
+    assert s["start_tick"] == 1000 - 256 == 744
+    assert s["end_tick"] - s["start_tick"] > 1920  # long multikill runs long
 
 
 def test_5k_classified_as_4k():
@@ -832,7 +837,7 @@ def test_wallbang_awp_detected():
     assert s["pov_steam_id"] == "A"
     assert s["kill_ticks"] == [2000]
     assert s["end_tick"] == 2000 + 128
-    assert s["start_tick"] == s["end_tick"] - 1280
+    assert s["start_tick"] == 2000 - 256
 
 
 def test_wallbang_requires_penetration():
@@ -984,7 +989,7 @@ def test_ninja_defuse_detected():
     assert defs[0]["pov_steam_id"] == "CT1"
     assert defs[0]["round"] == 1
     assert defs[0]["end_tick"] == 4000 + 128
-    assert defs[0]["start_tick"] == 3600 - 320
+    assert defs[0]["start_tick"] == 3600 - 256
 
 
 def test_spotted_clutch_defuse_detected():

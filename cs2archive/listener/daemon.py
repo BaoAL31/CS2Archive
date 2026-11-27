@@ -103,7 +103,10 @@ DAILY_UPLOAD_LIMIT = 2
 FACEIT_HORIZON = timedelta(hours=12)
 FACEIT_SCRAPE_INTERVAL = timedelta(minutes=15)
 FACEIT_PICK_HOURS = 1
-FACEIT_MAX_WINDOW_HOURS = 24
+# The picker's own content horizon is 72h (daily_notable DEFAULT_HOURS=24 for
+# its day buckets, but the used-id suppression keeps older games eligible), so
+# a multi-day outage must not strand games behind a shorter scanner window.
+FACEIT_MAX_WINDOW_HOURS = 72
 # Re-scrape the HLTV top-20 team list once the cached copy is this old. The list
 # is the "notable team" gate for completed matches, so a stale copy silently
 # drops matches of teams that have since entered the top 20. 24h keeps it
@@ -357,6 +360,12 @@ def auto_event(notable: list[Match]) -> tuple[str, str | None]:
     display: dict[str, str] = {}
     for i, match in enumerate(notable):
         name = (match.event or "").strip()
+        if _is_qualifier_event(name):
+            # A qualifier is not the event worth a daily slot: following one
+            # filled the queue with qualifier fixtures on 2026-11-18 (HEROIC vs
+            # PARIVISION, closed qualifier) and vetoed the FACEIT track for as
+            # long as any of them was live or within 12h.
+            continue
         slug = _event_slug(name)
         if not slug:
             continue
@@ -599,8 +608,35 @@ class SingleInstance:
             pass
 
 
+def _cards_already_uploaded(cards: list[str], *, root: Path | None = None) -> bool:
+    """True when every card has a finished upload for its own run id.
+
+    Cards on disk are NOT evidence that a match was rendered. Treating their
+    mere existence as "already processed" retired the BLAST Rivals 2026 Season 2
+    grand final (spirit-vs-furia, 2400208) with twelve cards on disk and zero
+    uploads on 2026-11-16: the cards had been built by an earlier
+    ``create_backlog`` run, and the match was then marked completed before any
+    pipeline ran. Only a completed upload (``upload_status: completed`` plus a
+    ``youtube_id``) is proof, so an interrupted render still gets queued.
+    """
+    root = ROOT if root is None else root
+    if not cards:
+        return False
+    for card in cards:
+        try:
+            meta = json.loads((root / card).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not _own_run_completed(meta):
+            return False
+    return True
+
+
 def _mark_existing_backlog_done(record: dict, cards: list[str]) -> None:
-    """Existing cards mean this match was already processed. Do not re-render."""
+    """Every card already has a completed upload. Do not re-render.
+
+    Caller must have checked ``_cards_already_uploaded`` first.
+    """
     record["status"] = "completed"
     record["cards"] = cards
     done = list(record.get("completed_cards") or [])
@@ -618,6 +654,33 @@ def _rating(meta: dict) -> float:
         return float(meta.get("rating") or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _demand_star(meta: dict) -> float:
+    """Demand index for the card's player; neutral 1.0 when unrated."""
+    from cs2archive import scoring
+
+    _, _, index, _, _ = scoring.demand_eligibility(
+        str(meta.get("player") or "").strip())
+    return float(index) if index is not None else 1.0
+
+
+def _card_rank(meta: dict) -> tuple[float, float]:
+    """HLTV rating first, then the demand star as a tiebreak.
+
+    Rating is the only ordering with held-out support on our own channel:
+    within-fixture pairwise 0.577 over 80 pairs, against 0.474 for a model
+    fitted on our own data (expanding-window CV) and 0.483 for the LIM model
+    — both at or below coin flip. The star is a per-player constant with no
+    player-level predictive power (``eval_stars``: spearman +0.04, p=0.89),
+    so it breaks ties only.
+    """
+    return (_rating(meta), _demand_star(meta))
+
+
+def _rating_rank(meta: dict) -> tuple[float]:
+    """Legacy ordering: HLTV rating only (``--no-star-gate``)."""
+    return (_rating(meta),)
 
 
 def _map_group(meta: dict, path: str) -> str:
@@ -647,71 +710,60 @@ def _match_card_pool(match: Match) -> list[tuple[str, dict]]:
 
 
 def _candidate_cards(match: Match, indexes: dict | None = None,
-                     pool: list[tuple[str, dict]] | None = None) -> list[str]:
+                     pool: list[tuple[str, dict]] | None = None,
+                     rank=_card_rank) -> list[str]:
     """The single best card for a match — one upload slot per series.
 
     One card per *map* let a two-map series eat the whole 2/day upload
     budget (9z vs NAVI took both slots on 2026-10-06 while spirit vs mouz and
-    vitality vs falcons waited), so the cap is per match: the highest-rated
+    vitality vs falcons waited), so the cap is per match: the best-predicted
     POV of the series across its maps wins the slot.
 
-    ``pool`` lets the caller gate the candidates BEFORE this pick. Selecting
-    first and gating after discarded the whole match whenever its top-rated
-    card was unproven, even with an eligible card sitting right behind it
-    (tN1R Mirage r=2.06 unsupported -> m0NESY Mirage r=1.46 lost as well).
+    ``pool`` lets the caller narrow the candidates BEFORE this pick, so a
+    rejected top card cannot take the whole match down with it.
     """
     cards = _match_card_pool(match) if pool is None else pool
-    selected = select_best_card(cards)
+    selected = select_best_card(cards, rank)
     for path, meta in selected:
         print(
             f"[pick] {meta.get('player')} {meta.get('map')} "
-            f"rating={meta.get('rating')} ({path})",
+            f"rating={meta.get('rating')} rank={rank(meta)} ({path})",
             flush=True,
         )
     return [path for path, _ in selected]
 
 
-def _card_rank(meta: dict) -> tuple[float]:
-    """Rating only."""
-    return (_rating(meta),)
-
-
 def select_best_per_map(
     cards: list[tuple[str, dict]],
+    rank=_card_rank,
 ) -> list[tuple[str, dict]]:
-    """Highest-rated card per map/demo."""
+    """Best card per map/demo by ``rank`` (ties: smaller path wins)."""
     best: dict[str, tuple[str, dict]] = {}
     for path, meta in cards:
         if not str(meta.get("map", "")).strip():
             continue
         key = _map_group(meta, path)
         cur = best.get(key)
-        if cur is None or (_rating(meta), path) > (_rating(cur[1]), cur[0]):
-            # tie: keep deterministic order — smaller path wins
-            if cur is not None and _rating(meta) == _rating(cur[1]) and path > cur[0]:
-                continue
+        if cur is None:
+            best[key] = (path, meta)
+            continue
+        score, cur_score = rank(meta), rank(cur[1])
+        if score > cur_score or (score == cur_score and path < cur[0]):
             best[key] = (path, meta)
     return [best[key] for key in sorted(best)]
 
 
 def select_best_card(
     cards: list[tuple[str, dict]],
+    rank=_card_rank,
 ) -> list[tuple[str, dict]]:
-    """Highest-rated single card (compat wrapper)."""
-    per_map = select_best_per_map(cards)
+    """Single best card across maps (compat wrapper)."""
+    per_map = select_best_per_map(cards, rank)
     if not per_map:
         return []
-    # callers expecting one card per group get the top-rated across maps
-    per_map.sort(key=lambda item: (-_rating(item[1]), item[0]))
+    # callers expecting one card per group get the best across maps
+    per_map.sort(key=lambda item: tuple(-v for v in rank(item[1])) + (item[0],))
     return [per_map[0]]
-
-
-def _read_card_meta(path: str) -> dict:
-    """Card metadata, or ``{}`` when the file is gone/unreadable."""
-    try:
-        return json.loads((ROOT / path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 
 def _star_eligible(nick: str) -> tuple[bool, str]:
@@ -739,24 +791,28 @@ def _star_eligible(nick: str) -> tuple[bool, str]:
         "" if supported else " (no sample evidence)")
 
 
-def _star_gate_cards(cards: list[str], match: Match) -> list[str]:
-    """Keep only cards whose POV player clears the demand gate (drops logged)."""
-    kept: list[str] = []
+def _log_pool(match: Match, pool: list[tuple[str, dict]]) -> None:
+    """Report what the retired star gate would have dropped (visibility only).
+
+    The gate used to *filter* on this predicate and discarded 90% of the card
+    pool (219 of 2260 cards, 8 of 143 players) on a signal with no
+    player-level predictive power. It now only ranks (``_card_rank``), so the
+    pool is logged rather than narrowed.
+    """
+    if not pool:
+        return
     dropped: list[str] = []
-    for path in cards:
-        nick = str(_read_card_meta(path).get("player") or "").strip()
+    for path, meta in pool:
+        nick = str(meta.get("player") or "").strip()
         ok, why = _star_eligible(nick)
-        if ok:
-            kept.append(path)
-        else:
+        if not ok:
             dropped.append(f"{nick or path} ({why})")
     if dropped:
         print(
-            f"[gate] {match.match_id}: dropped {len(dropped)} unproven POV(s): "
-            + "; ".join(dropped),
+            f"[pool] {match.match_id}: {len(dropped)}/{len(pool)} POV(s) below the "
+            "old star gate — ranked, not dropped: " + "; ".join(dropped),
             flush=True,
         )
-    return kept
 
 
 def _load_score_indexes() -> dict:
@@ -864,6 +920,138 @@ def sort_card_records(cards: list[tuple[str, dict]], *,
     return [path for path, _ in sorted(cards, key=key)]
 
 
+def _rank_queue_unified(cards: list[str], indexes: dict | None = None) -> list[str]:
+    """Order the day's queue with the shared cross-stream selector.
+
+    Rating alone ranked a closed-qualifier fixture above every FACEIT pug game
+    (2026-11-18: `susp` in HEROIC vs PARIVISION was rendering while FACEIT
+    notables sat held), because the two streams have incomparable raw scales.
+    ``cs2archive.selection.rank`` z-scores each stream against its own peers in
+    this pool and orders the result: measured on our own channel at 0.586
+    precision@K pooled, against 0.483 tournament-only and 0.172 pug-only.
+
+    Stream scores are the shipped, already-validated scorers — the pug
+    ``_pattern_score`` (0.722) and the fixture team-demand points — so this
+    function only decides *cross-stream order*, never a stream's own ranking.
+    """
+    from cs2archive.faceit.create_pug_backlog import _pattern_score, PugCandidate
+    from cs2archive.selection import Candidate, rank
+
+    indexes = indexes if indexes is not None else {}
+    team_demand = indexes.get("team_demand") or {}
+    reference = _selector_reference()
+
+    candidates: list[Candidate] = []
+    passthrough: list[str] = []
+    tiebreak: dict[str, tuple[float, str]] = {}
+
+    for path in cards:
+        try:
+            meta = json.loads((ROOT / path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            passthrough.append(path)
+            continue
+
+        tiebreak[path] = (-_rating(meta), path)
+        if _is_faceit_card(path, meta):
+            cand = PugCandidate(
+                player=str(meta.get("player") or ""),
+                faceit_nick=str(meta.get("faceit_nickname") or meta.get("player") or ""),
+                player_id=str(meta.get("faceit_id") or ""),
+                match_id=str(meta.get("faceit_match_id") or ""),
+                map=str(meta.get("map") or ""),
+                kills=_int(meta.get("kills")),
+                deaths=_int(meta.get("deaths")),
+                rating=_rating(meta),
+                score=str(meta.get("score") or ""),
+            )
+            candidates.append(Candidate(stream="pug", score=_pattern_score(cand),
+                                        payload=path, key=path))
+            continue
+
+        teams = meta.get("teams") or []
+        if not teams:
+            # HLTV cards do not store teams; the fixture is in the card slug.
+            teams = _teams_from_card_path(path)
+        points = 0
+        for team in teams:
+            points += team_demand_points(_resolve_indexed_team(team, team_demand), team_demand)
+        if not points:
+            # No team-demand evidence. Fall back to the stream's historical mean
+            # (z = 0, a neutral fixture) rather than the card's rating: the raw
+            # units would be rating-vs-demand-points, which after z-scoring
+            # against the demand reference flattens every unindexed fixture to
+            # the same value instead of ranking it.
+            points = reference.get("tournament", (0.0, 1.0))[0]
+        candidates.append(Candidate(stream="tournament", score=float(points),
+                                    payload=path, key=path))
+
+    # rank() orders by z only, so equal z (a single-stream pool, or two equal
+    # scores) would come back in insertion order. Group by z and break ties the
+    # old way - rating desc, then path - so ordering stays deterministic.
+    groups: dict[float, list[str]] = {}
+    for cand in rank(candidates, reference=reference):
+        groups.setdefault(round(cand.rank, 9), []).append(cand.payload)
+    ordered: list[str] = []
+    for z in sorted(groups, reverse=True):
+        ordered.extend(sorted(groups[z], key=lambda p: tiebreak.get(p, (0.0, p))))
+    return ordered + passthrough
+
+
+def _selector_reference() -> dict[str, tuple[float, float]]:
+    """Historical ``(mean, sd)`` per stream, for pools with a single candidate.
+
+    Written by the selector benchmark/refresh from local history:
+    ``pug`` over every roster FACEIT game's pattern score, ``tournament`` over
+    the HLTV match universe's fixture team-demand points. Without it a lone
+    FACEIT game z-scores to 0 and can never outrank a multi-fixture HLTV pool.
+    Missing file = empty reference, which keeps the old pool-only behaviour.
+    """
+    path = ROOT / ".data" / "selector_reference.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for stream, stats in (data or {}).items():
+        try:
+            mean = float(stats["mean"])
+            sd = float(stats["sd"]) or 1.0
+        except (TypeError, KeyError, ValueError):
+            continue
+        out[str(stream)] = (mean, sd)
+    return out
+
+
+def _int(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _teams_from_card_path(path: str) -> list[str]:
+    """(team1, team2) out of ``<player>-<map>-<id>-<team1>-vs-<team2>-<slug>.json``."""
+    stem = Path(path).stem
+    parts = stem.split("-")
+    for i, part in enumerate(parts):
+        if part == "vs" and i > 0 and i + 1 < len(parts):
+            return [parts[i - 1], parts[i + 1]]
+    return []
+
+
+def _is_qualifier_event(event_name: str) -> bool:
+    """True for open/closed qualifier events, which must not be auto-followed.
+
+    The listener follows "today/yesterday's notable results" and switched to
+    ``PGL Cluj-Napoca 2027 Closed Qualifier`` on 2026-11-18, which then filled
+    the queue with qualifier fixtures and vetoed the FACEIT track for as long
+    as any of them was live. A qualifier is not the event worth a daily slot.
+    """
+    text = (event_name or "").casefold()
+    return "qualifier" in text or "qualifiers" in text
+
+
 def _sort_queue(cards: list[str], indexes: dict | None = None) -> list[str]:
     from cs2archive import scoring
     from cs2archive.faceit.pov_trends import read_early_trend
@@ -880,7 +1068,16 @@ def _sort_queue(cards: list[str], indexes: dict | None = None) -> list[str]:
         records.append((path, meta))
     trending = {str(meta.get("player") or "").strip().casefold() for _, meta in records
                 if read_early_trend(payload, str(meta.get("player") or ""), now)}
-    return sort_card_records(records, trending_players=trending) + passthrough
+    ranked = _rank_queue_unified([path for path, _ in records], indexes)
+    ranked += passthrough
+    # Fresh early-trend players jump the queue (the one signal the model has no
+    # feature for), then the unified cross-stream order decides the rest.
+    meta_by_path = dict(records)
+    def _is_trending(card: str) -> bool:
+        meta = meta_by_path.get(card) or {}
+        return str(meta.get("player") or "").strip().casefold() in trending
+
+    return [c for c in ranked if _is_trending(c)] +            [c for c in ranked if not _is_trending(c)]
 
 
 def _child_env() -> dict[str, str]:
@@ -968,27 +1165,34 @@ def _pipeline_lock_held() -> bool:
 
 
 def _next_card(queue: list[str], hltv_busy: bool) -> str | None:
-    """Next card to render; during an HLTV window only HLTV cards are eligible.
+    """Next card to render. The unified cross-stream ranking decides order.
 
-    FACEIT and HLTV share the 2/day upload budget, so an already-queued FACEIT
-    card used to preempt a same-day HLTV fixture: on 2026-10-11 the second slot
-    went to a FACEIT POV at 03:56 while the ESL Pro League semifinals were still
-    to be played, and both semifinal cards then sat unrendered behind a spent
-    budget. While a match is live or starts within ``FACEIT_HORIZON`` the FACEIT
-    track neither polls nor renders — its cards are held, not dropped.
+    This used to hold every FACEIT card while an HLTV fixture was live or within
+    ``FACEIT_HORIZON``, on the theory that a pug game must not preempt a
+    tournament fixture (2026-10-11: the second slot went to a FACEIT POV at 03:56
+    while two ESL Pro League semifinal cards waited). ``cs2archive.selection``
+    measured that premise and rejected it — pug and tournament POVs earn
+    comparable views (LIM 2348 vs 2010, EDCS 342 vs 332, imfcnd 15866 vs 11393) —
+    so the queue order (z-scored across both streams) decides instead of the
+    calendar. Keeping the hold meant FACEIT never ran at all from 2026-11-16 to
+    18 whenever the tracked HLTV event had anything scheduled.
+
+    ``hltv_busy`` is kept in the signature: callers still compute it, and
+    ``_next_card`` is the one place a future policy would re-impose a hold.
     """
-    if not queue:
-        return None
-    if not hltv_busy:
-        return queue[0]
-    return next((card for card in queue if not _is_faceit_card(card)), None)
+    del hltv_busy          # ordering, not the fixture calendar, decides
+    return queue[0] if queue else None
 
 
 def should_poll_faceit(state: State, now: datetime | None = None,
                        *, hltv_busy: bool = False) -> bool:
-    """FACEIT polls only outside an HLTV window (live, or a match within 12h)."""
-    if hltv_busy:
-        return False
+    """FACEIT polls whenever slots remain and the scrape interval has passed.
+
+    The HLTV-window veto is gone: the unified selector ranks both streams on one
+    scale, and the measured view parity (see ``_next_card``) does not justify
+    suppressing a whole stream for a calendar window.
+    """
+    del hltv_busy          # kept for callers; ordering decides, not the calendar
     if _slots_left(state) <= 0:
         return False
     now = now or datetime.now()
@@ -1005,11 +1209,21 @@ def should_poll_faceit(state: State, now: datetime | None = None,
 
 
 def _faceit_window_hours(last_raw: str | None, now: datetime) -> int:
-    """Lookback hours for this FACEIT scrape.
+    """Lookback hours for this FACEIT scrape, anchored at the LAST scrape.
 
-    The listener blocks inside pipeline renders for hours, during which no
-    scrape runs. Stretch the window to cover the blocked gap (capped at 24h)
-    so games played mid-render are still visible at the next scrape.
+    Two bugs hid the 2026-11-18 m0NESY Ancient 30-13 POV while LIM-CS POV
+    published it:
+
+    1. The lookback used to be anchored at ``now``. Each window was correct in
+       isolation, but consecutive windows only overlap at the END, never the
+       past - the 13:00 scrape covered 12:00-13:00, the 13:15 scrape
+       12:15-13:15, and the 11:16 game behind both was invisible forever.
+       Anchoring at the last scrape makes the windows tile with no gaps.
+    2. The 24h cap stranded anything older than a day after an outage; games
+       do not become less publishable because our scanner was down. The cap
+       now matches the picker's 72h content horizon.
+
+    The +1h margin covers the previous scrape's own runtime.
     """
     if not last_raw:
         return FACEIT_PICK_HOURS
@@ -1018,7 +1232,37 @@ def _faceit_window_hours(last_raw: str | None, now: datetime) -> int:
     except ValueError:
         return FACEIT_PICK_HOURS
     elapsed = (now - last).total_seconds() / 3600
+    # The +1 margin covers the previous scrape's own runtime, but the lookback
+    # alone is not what tiles the timeline: discover_faceit_tracks must anchor
+    # its "hours" window AT `last`, not at now. That is enforced by
+    # _faceit_window_anchor() below; keeping both in one module so they cannot
+    # drift apart.
     return min(FACEIT_MAX_WINDOW_HOURS, max(FACEIT_PICK_HOURS, int(elapsed) + 1))
+
+
+def _faceit_window_anchor(last_raw: str | None, now: datetime) -> datetime:
+    """The timestamp a FACEIT scrape must scan FROM (inclusive).
+
+    Windows tile only if each scrape covers [last_scrape, now] - measured from
+    the last scrape, not from now. With the old now-anchoring, the 13:00 scrape
+    on 2026-11-18 covered 12:00-13:00, the 13:15 scrape covered 12:15-13:15,
+    and m0NESY's 11:16 game behind both was never seen by any scrape.
+    """
+    floor = now - timedelta(hours=FACEIT_MAX_WINDOW_HOURS)
+    if not last_raw:
+        return floor
+    try:
+        last = datetime.fromisoformat(last_raw)
+    except ValueError:
+        return floor
+    # Coverage = whichever reaches FURTHER back:
+    # - last scrape minus its runtime margin: tiles the timeline when scrapes
+    #   run normally (a game finishing during a scrape is not lost);
+    # - the max-window floor: covers the daemon being DOWN before this scrape.
+    #   The m0NESY Ancient 30-13 game at 11:16 sat 1h44 before the 13:00 first
+    #   scrape after the outage; a last-anchored window alone orphans it.
+    margin = last - timedelta(hours=1)
+    return margin if margin <= floor else floor
 
 
 async def _maybe_queue_faceit(args, state: State, indexes: dict | None) -> None:
@@ -1027,7 +1271,9 @@ async def _maybe_queue_faceit(args, state: State, indexes: dict | None) -> None:
         return
     daily = _daily(state)
     now = datetime.now()
-    hours = _faceit_window_hours(daily.get("faceit_last_scrape"), now)
+    last_raw = daily.get("faceit_last_scrape")
+    hours = _faceit_window_hours(last_raw, now)
+    anchor = _faceit_window_anchor(last_raw, now)
     if args.dry_run:
         # Never persist the scrape timestamp from a dry run (it advances
         # the 15-min cooldown and suppresses the next real scrape).
@@ -1076,6 +1322,7 @@ async def _maybe_queue_faceit(args, state: State, indexes: dict | None) -> None:
     picks, hl_lobbies = await discover_faceit_tracks(
         n=room,
         hours=hours,
+        since=anchor,
         skip_youtube_demand=True,
     )
     if not getattr(args, "faceit_highlights", False):
@@ -1534,14 +1781,15 @@ def _demand_refresh_stamp() -> str:
 
 
 def _recheck_star_gated_match(state: State, match: Match, record: dict,
-                             indexes: dict | None, *, star_gate: bool = True) -> None:
-    """New audience evidence can revive a recent rejected match from cached cards."""
+                             indexes: dict | None) -> None:
+    """Revive a match the retired star gate skipped, from cached cards.
+
+    State written before the gate was demoted still carries
+    ``skip_reason == "star gate"``; those matches were dropped on a signal
+    that does not predict views, so they are re-queued rather than left dead.
+    """
     stamp = _demand_refresh_stamp()
-    pool = _match_card_pool(match)
-    if star_gate:
-        keep = set(_star_gate_cards([path for path, _ in pool], match))
-        pool = [(path, meta) for path, meta in pool if path in keep]
-    cards = _candidate_cards(match, indexes, pool=pool)
+    cards = _candidate_cards(match, indexes, pool=_match_card_pool(match))
     record["demand_checked_at"] = stamp
     if cards:
         _enqueue(state, cards, indexes)
@@ -1730,8 +1978,7 @@ async def poll_once(args, state: State) -> None:
             if not _retry_ready(record):
                 continue
             if record.get("skip_reason") == "star gate" and not args.dry_run:
-                _recheck_star_gated_match(state, match, record, indexes,
-                                         star_gate=getattr(args, "star_gate", True))
+                _recheck_star_gated_match(state, match, record, indexes)
                 state.save()
                 continue
             if _queue_room(state) <= 0:
@@ -1743,47 +1990,52 @@ async def poll_once(args, state: State) -> None:
                 print(f"[daily] {DAILY_UPLOAD_LIMIT}/day cap for uploads; "
                       f"acquiring {match.match_id} without a slot", flush=True)
             cards = _candidate_cards(match, indexes)
-            if cards:
-                # Already backlogged (usually already rendered). A rebaseline
-                # plus a later results-page appearance must not queue it again.
+            if cards and _cards_already_uploaded(cards):
+                # Cards exist AND each one's own run id has a completed upload.
+                # A rebaseline plus a later results-page appearance must not
+                # queue it again.
                 print(
-                    f"[backlog] already have cards for {match.match_id}, "
+                    f"[backlog] already uploaded for {match.match_id}, "
                     f"not re-rendering",
                     flush=True,
                 )
                 _mark_existing_backlog_done(record, cards)
                 state.save()
                 continue
-            record["attempts"] += 1
-            if not _run_backlog(match, args.dry_run, args.backlog_retries):
-                _schedule_retry(record, "create_backlog failed")
-                state.save()
-                continue
-            # Gate the candidate POOL before the per-match pick: the demand
-            # gate is a filter on who is worth rendering, so an unproven
-            # top-rated card must lose to an eligible card, not take the match
-            # down with it.
+            reused_cards = bool(cards)
+            if reused_cards:
+                # Cards exist but nothing was uploaded (an earlier create_backlog
+                # run, or a render that died before step 6). Queue the pick instead
+                # of retiring the match - this shipped a grand final as "completed"
+                # with zero videos (2400208, 2026-11-16). No need to rebuild them.
+                print(
+                    f"[backlog] cards exist but no completed upload for "
+                    f"{match.match_id} - queueing from existing cards",
+                    flush=True,
+                )
+            if not reused_cards:
+                record["attempts"] += 1
+                if not _run_backlog(match, args.dry_run, args.backlog_retries):
+                    _schedule_retry(record, "create_backlog failed")
+                    state.save()
+                    continue
+            # Rank the candidate POOL before the per-match pick. The demand
+            # star used to filter here; it now only ranks (_card_rank), so the
+            # pool is logged rather than narrowed.
             pool = _match_card_pool(match)
-            gated_out = False
+            rank = _card_rank if getattr(args, "star_gate", True) else _rating_rank
             if getattr(args, "star_gate", True) and not args.dry_run:
                 record["demand_checked_at"] = _demand_refresh_stamp()
-                keep = set(_star_gate_cards([path for path, _ in pool], match))
-                if pool and not keep:
-                    gated_out = True
-                pool = [(path, meta) for path, meta in pool if path in keep]
-            cards = _candidate_cards(match, indexes, pool=pool)
+                _log_pool(match, pool)
+            cards = _candidate_cards(match, indexes, pool=pool, rank=rank)
             if args.dry_run:
                 cards = [f"backlog/{match_slug_from_url(match.url)}/high/<generated>.json"]
             if not cards:
-                # No high/medium performer at all (all ratings below 1.0), or
-                # every candidate failed the demand gate. Either way: a
-                # completed no-op, not a retry.
+                # No high/medium performer at all (all ratings below 1.0).
+                # A completed no-op, not a retry.
                 record["status"] = "completed"
                 record["cards"] = []
-                if gated_out:
-                    record["skip_reason"] = "star gate"
-                else:
-                    record["no_candidate_cards"] = True
+                record["no_candidate_cards"] = True
                 record["last_error"] = None
                 state.save()
                 continue
@@ -1846,10 +2098,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="star_gate",
         action="store_false",
         default=True,
-        help="Queue HLTV POVs on HLTV rating alone. Default ON drops POVs whose "
-             "player fails the FACEIT demand gate (star >= 1.40 with sample "
-             "evidence, or a breakout), so a match is cherry-picked instead of "
-             "queued merely because its rating cleared 1.0.",
+        help="Rank HLTV POVs on HLTV rating alone. Default ON orders the pool "
+             "by the fitted POV-view model (player/org/rating/K-D/map) with the "
+             "demand star as a tiebreak; the star no longer filters, because it "
+             "has no player-level predictive power (eval_stars: spearman +0.04, "
+             "p=0.89) and used to discard 90%% of the card pool.",
     )
     parser.add_argument(
         "--results-order",

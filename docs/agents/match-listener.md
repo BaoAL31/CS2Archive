@@ -22,12 +22,12 @@ being tracked for five weeks after that event ended, so a live ESL Pro League
 season was invisible and the daemon fell through to the FACEIT track. The old
 constant survives only as the fallback when no notable result is visible.
 
-The demand gate filters the **candidate pool before** `select_best_card`
-picks the one card per match. Gating after the pick discarded the whole match
-whenever its top-rated card was unproven — tN1R Mirage (r=2.06, index 1.45 but
-20 videos / 0 recent, so `supported=False`) took the eligible m0NESY Mirage
-(r=1.46) down with it. A match whose every candidate fails the gate is a
-completed no-op with `skip_reason: star gate`.
+The demand star **ranks** the candidate pool; it no longer filters it. It used
+to drop every card whose player failed the FACEIT rule, which discarded 90% of
+the pool (219 of 2260 cards, 8 of 143 players) on a signal with no
+player-level predictive power — `eval_stars` measures spearman +0.04
+(permutation p=0.89) and a floor lift of 1.02x. The pool is now logged
+(`_log_pool`) and ranked, so a match is never emptied by the star.
 
 Team names for the gate are read from the result block's team cells
 (`td.team-cell .line-align .team`), **not** by splitting the match slug: real
@@ -135,12 +135,16 @@ Two of these are now wired into the HLTV queue (the CLI
 `score_cards backlog/<match_slug>` still prints the full chip table for
 inspection):
 
-- **Gate** — before queueing, `_star_gate_cards` drops every card whose POV
-  player fails the FACEIT rule (`_star_eligible` → `scoring.demand_eligibility`
-  at `FACEIT_STAR_FLOOR` 1.40: demand star **with sample evidence**, or a
-  breakout). Fail-closed: a missing/stale payload drops the match rather than
-  widening to rating alone, and the drop is logged per match. `--no-star-gate`
-  queues on HLTV rating only.
+- **Rank** — `_card_rank` orders the pool by HLTV rating, with the demand star
+  as a tiebreak. Rating is the only ordering with held-out support on our own
+  channel: within-fixture pairwise 0.577 over 80 pairs, against 0.474 for a
+  model fitted on our own data (expanding-window CV) and 0.483 for the LIM
+  model — both at or below coin flip. The star is a per-player constant with no
+  player-level signal (`eval_stars`: spearman +0.04, p=0.89), so it breaks ties
+  only. `--no-star-gate` drops the tiebreak and ranks on rating alone.
+  Grade any candidate selector with
+  `python -m cs2archive.shorts.eval_pov_selector` (within-fixture pairwise,
+  day top-1, and leave-one-channel-out against rating and random baselines).
 - **Order** — actionable matches are actioned by `_match_demand_points`
   (both teams' demand via `_resolve_indexed_team`, which tolerates the event
   words HLTV glues onto team 2, plus `match_highlight` views), highest first, so
@@ -211,12 +215,13 @@ player demand from public YouTube data without invoking HLTV harvesting,
 Shorts fitting, renders or Analytics OAuth. The daily comprehensive refresh
 remains in place. The task was manually run and verified with exit code 0.
 
-Recent matches rejected by the star gate are reconsidered once per new demand
-payload when they reappear in the existing today/yesterday result window.
-This reuses cached backlog cards; it does not re-download demos. Successfully
-queued/completed matches are not requeued. The strongest eligible rating still
-chooses the POV within each series. Queue priority puts fresh trending players
-first, then rating; one POV per series and the two-upload daily cap remain.
+Matches skipped by the retired star gate (`skip_reason: star gate` in state
+written before the demotion) are revived once per new demand payload when they
+reappear in the existing today/yesterday result window. This reuses cached
+backlog cards; it does not re-download demos. Successfully queued/completed
+matches are not requeued. The strongest rating still chooses the POV within
+each series. Queue priority puts fresh trending players first, then rating; one
+POV per series and the two-upload daily cap remain.
 
 ## Grading the gate (replay_gate + ledger + forward metrics)
 

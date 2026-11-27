@@ -169,3 +169,16 @@ def test_player_page_first_video_block_wins_over_the_monitor_block():
     assert out["resolution"] == "1280x960"
     assert out["aspect_ratio"] == "4:3"
     assert out["scaling_mode"] == "Stretched"
+
+
+def test_safe_stdio_survives_unencodable_nick():
+    """A nick with a non-cp1252 char must not kill a render (Wıcadia, 2026-11-08)."""
+    from cs2archive.safe_stdio import safe_stdio
+
+    safe_stdio()  # idempotent; must not raise on a normal console
+
+    # And the actual failure mode: printing the nick through the hardened stream.
+    import sys
+    nick = "Wıcadia"  # Turkish dotless i
+    sys.stdout.write(f"  [spec-lock] POV target: {nick.upper()}\n")
+    sys.stdout.flush()

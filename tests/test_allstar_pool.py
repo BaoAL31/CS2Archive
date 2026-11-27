@@ -156,6 +156,53 @@ def test_oldest_headline_date_drives_the_pagination_stop():
     assert oldest_headline_date(RESULTS_HTML) < window_start
 
 
+# The default /results view opens with a "Featured results" holder (a few
+# matches, no dated headline) ahead of the real one. Reading only the first
+# holder saw 4 matches per page and made the fortnight window look empty.
+FEATURED_THEN_RESULTS_HTML = """
+<div class="results-holder">
+  <div class="standard-headline">Featured results</div>
+  <div class="result-con">
+    <a href="/matches/2400009/mouz-vs-betboom-iem-beijing-2026">MOUZ vs BetBoom</a>
+    <div class="event-name">IEM Beijing 2026</div>
+  </div>
+</div>
+<div class="results-holder">
+  <div class="standard-headline">Results for November 7th 2026</div>
+  <div class="result-con">
+    <a href="/matches/2400008/furia-vs-betboom-iem-beijing-2026">FURIA vs BetBoom</a>
+    <div class="event-name">IEM Beijing 2026</div>
+  </div>
+  <div class="standard-headline">Results for November 4th 2026</div>
+  <div class="result-con">
+    <a href="/matches/2400002/e-vs-f-iem-beijing-2026">E vs F</a>
+    <div class="event-name">IEM Beijing 2026</div>
+  </div>
+</div>
+"""
+
+
+def test_parse_results_matches_reads_every_holder_not_just_the_featured_one():
+    from datetime import date
+
+    everything = parse_results_matches(FEATURED_THEN_RESULTS_HTML, "https://www.hltv.org")
+    assert [m["match_id"] for m in everything] == ["2400009", "2400008", "2400002"]
+    assert everything[1]["result_date"] == "2026-11-07"
+
+    recent = parse_results_matches(
+        FEATURED_THEN_RESULTS_HTML, "https://www.hltv.org",
+        on_dates={date(2026, 11, 7)},
+    )
+    # The featured block carries no date, so it is kept; the dated block filters.
+    assert [m["match_id"] for m in recent] == ["2400009", "2400008"]
+
+
+def test_oldest_headline_date_ignores_the_undated_featured_holder():
+    from datetime import date
+
+    assert oldest_headline_date(FEATURED_THEN_RESULTS_HTML) == date(2026, 11, 4)
+
+
 def test_scrape_window_is_a_fixed_fortnight():
     from datetime import date
 

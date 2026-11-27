@@ -620,9 +620,36 @@ fn find_field_type(name: &str, field_type_map: &mut AHashMap<String, FieldType>)
 }
 
 impl ConstructorField {
+    /// Number of raw bits for the fixedN integer encoders ("fixed8" -> 8), if this
+    /// field uses one. Since the CS2 update of 2026-11-11 these encoders are common
+    /// on CCSPlayerController (`m_nKillCount`, `m_recentKillQueue`, `m_iTeamNum`).
+    fn fixed_bits(&self) -> Option<u8> {
+        match self.encoder.as_str() {
+            "fixed8" => Some(8),
+            "fixed16" => Some(16),
+            "fixed32" => Some(32),
+            _ => None,
+        }
+    }
+
     pub fn find_decoder(&self, qf_map: &mut QfMapper) -> Decoder {
         if self.var_name == "m_iClip1" {
             return Decoder::AmmoDecoder;
+        }
+        if let Some(n) = self.fixed_bits() {
+            let base = self
+                .field_type
+                .generic_type
+                .as_ref()
+                .map(|g| g.base_type.as_str())
+                .unwrap_or(self.field_type.base_type.as_str());
+            return match base {
+                "int8" | "int16" | "int32" => Decoder::FixedBitsSignedDecoder(n),
+                "uint64" | "HSequence" | "CEntityIndex" | "CUtlStringToken" => {
+                    Decoder::FixedBits64Decoder(n)
+                }
+                _ => Decoder::FixedBitsDecoder(n),
+            };
         }
         let dec = match BASETYPE_DECODERS.get(&self.field_type.base_type) {
             Some(decoder) => decoder.clone(),

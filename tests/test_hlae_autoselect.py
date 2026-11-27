@@ -61,7 +61,30 @@ def test_select_picks_newest_installed_when_cs2_unpinned(tmp_path):
     with patch("cs2archive.pov.render_version_check.read_pe_version",
                side_effect=_fake_pe({"2.192.8": tmp_path / "HLAE-2.192.8" / "HLAE.exe",
                                      "2.192.10": tmp_path / "HLAE-2.192.10" / "HLAE.exe"})):
+        # 1.41.9.9 sits between the top pin (1.41.9.5) and 1.42.0.0's own row,
+        # so it is pinned through the top pre-1.42 row: the table says the
+        # newest pre-1.42 HLAE covers every 1.41.9.x.
         ver, path, how = select_hlae_for_cs2("1.41.9.9", tmp_path)
+    assert ver == (2, 192, 10)
+    assert how == "pin"
+
+
+def test_select_pins_hlae_2_193_1_for_cs2_1_42(tmp_path):
+    """CS2 1.42.0.0 needs the HLAE built for it (2.193.1, released 2026-11-20)."""
+    _make_installed(tmp_path, ["2.192.10", "2.193.1"])
+    with patch("cs2archive.pov.render_version_check.read_pe_version",
+               side_effect=_fake_pe({"2.192.10": tmp_path / "HLAE-2.192.10" / "HLAE.exe",
+                                     "2.193.1": tmp_path / "HLAE-2.193.1" / "HLAE.exe"})):
+        ver, path, how = select_hlae_for_cs2("1.42.0.0", tmp_path)
+    assert ver == (2, 193, 1)
+    assert how == "pin"
+
+
+def test_cs2_1_42_with_only_old_hlae_falls_to_newest_installed(tmp_path):
+    _make_installed(tmp_path, ["2.192.10"])
+    with patch("cs2archive.pov.render_version_check.read_pe_version",
+               side_effect=_fake_pe({"2.192.10": tmp_path / "HLAE-2.192.10" / "HLAE.exe"})):
+        ver, path, how = select_hlae_for_cs2("1.42.0.0", tmp_path)
     assert ver == (2, 192, 10)
     assert how == "newest-installed"
 

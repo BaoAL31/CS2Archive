@@ -11,6 +11,22 @@
 - **HLTV demo acquisition** — Pipeline step 1 and `hltv match` use CloakBrowser (`scrapers/hltv_acquire.py`), persistent profile `.sessions/hltv-cloak/`. Undersized archives (<1MB) are not treated as cache hits. Fallback: pass `--demo` with a local `.rar` or `.dem`.
 - **HLTV page scraping** — `fetch_hltv_page_html()` uses CloakBrowser persistent context (same `.sessions/hltv-cloak/` profile as downloads, Cloudflare-safe) instead of CDP. Each call opens its own context and closes it, so it is thread-safe when invoked via `asyncio.to_thread`. Rate-limited retry: up to 10 attempts, delay `min(2*attempt, 60)`.
 - **Split demos (p1, p2)** — IEM tournaments sometimes split single-map demos into parts (`-p1`, `-p2`). `render_pov.py` handles this automatically. The `.rar` may contain multiple `.dem` files — `extract_demo()` in `downloader.py` now extracts all of them.
+- **Demos recorded after the CS2 update of 2026-11-11 need a patched csda** — the update
+  added `uint8` fields with the `fixed8` encoder to `CCSPlayerController`
+  (`m_recentKillQueue`, `m_nFirstKill`, `m_nKillCount`). demoinfocs v4 read them as
+  varints, so any value ≥ 128 consumed an extra byte and desynced the packet:
+  `Error analyzing demo: ...: nextByte: insufficient buffer (697 of 697)`. `csdm
+  analyze` then **exits 0 having stored nothing** and `csdm json` reports `No demos to
+  export`, so pipeline step 1 dies with a misleading `ANALYZE_NO_JSON`/`ANALYZE_NO_ROUNDS`.
+  Every BLAST Rivals 2026 Season 2 demo hits this (found 2026-11-14). Fix:
+  `tools/rebuild_csda_fixed8.sh` — clones cs-demo-analyzer `v1.10.5` (the revision csdm
+  3.20.1 ships), backports demoinfocs PRs #764/#765 into the vendored v4 `sendtables2`
+  decoder and installs it as `resources/static/csda.exe`. **Re-run it after every csdm
+  update**, which overwrites that binary. Do NOT instead drop in cs-demo-analyzer
+  v1.14.1: it parses the demo but its bulk-import columns no longer match csdm 3.20.1's
+  schema (`ERROR: invalid input syntax for type integer: "Glock-18"  CONTEXT: COPY shots,
+  line 1, column round_number`). `demoparser2` needs `>= 0.42.2` for the same reason
+  (0.41.4 throws `EntityNotFound`), which matters for the overlay/hook/voice paths.
 - **PBDEMS2 format** — PGL tournaments use a custom demo format. csdm now supports it (requires `--source challengermode` for analyze). Use `csdm analyze <demo> --source challengermode`.
 - **HLTV CDN blocks image downloads** — Player body shots must be scraped via shared `HLTVScraper` (single Chrome instance, response interception). Rate-limited with 2s delay between players. One reusable page per scraper, no fresh context per player.
 - **Background removal at download time** — `rembg` runs during avatar download (not during thumbnail generation). Player page images (400×417) are already transparent — rembg only needed for match page fallback (200×200 with bg). Cutout PNGs saved as `{nickname}.png` in `demos/avatars/`.

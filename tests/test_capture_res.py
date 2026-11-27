@@ -54,16 +54,48 @@ def test_aspect_parses_from_resolution_string_when_ratio_missing():
 def test_unknown_player_returns_none_then_caller_falls_back_to_16_9():
     assert capture_res.capture_size_for_player(None) is None
     assert capture_res.capture_size_for_player({}) is None
-    assert capture_res.capture_size_for_aspect("") == (1920, 1080)
+    w, h = capture_res.capture_size_for_aspect("", max_height=1080, max_width=1920)
+    assert (w, h) == (1920, 1080)
 
 
-def test_height_never_exceeds_desktop():
-    """Above the desktop HLAE clamps height and keeps width -> aspect changes."""
-    w, h = capture_res.capture_size_for_aspect("4:3", max_height=1440)
-    assert (w, h) == (1440, 1080)
+def test_height_never_exceeds_the_desktop_or_the_export():
+    """Above the desktop HLAE clamps height and keeps width -> aspect changes.
+
+    The ceiling is min(desktop, 1440 export), so a 1080p desktop still caps at
+    1080 and a 1440p one captures 1440 (asserted against the passed desktop,
+    not a hardcoded machine constant).
+    """
+    for desktop_h, desktop_w in ((1080, 1920), (1440, 2560), (2160, 3840)):
+        w, h = capture_res.capture_size_for_aspect("4:3", max_height=desktop_h,
+                                                   max_width=desktop_w)
+        assert h <= min(desktop_h, 1440)
+        assert abs((w / h) - (4 / 3)) < 0.02
 
 
 def test_dimensions_are_even():
     for aspect in ("4:3", "16:9", "16:10", "5:4", "21:9", "32:9"):
         w, h = capture_res.capture_size_for_aspect(aspect)
         assert w % 2 == 0 and h % 2 == 0, aspect
+
+
+def test_1440p_desktop_captures_the_export_size_natively():
+    """A 1440p display must capture 2560x1440 (16:9) so nothing is upscaled."""
+    from cs2archive.capture_res import capture_size_for_aspect
+
+    assert capture_size_for_aspect("16:9", max_height=1440, max_width=2560) == (2560, 1440)
+    # 4:3 keeps its aspect at full height, so only the stretch remains
+    assert capture_size_for_aspect("4:3", max_height=1440, max_width=2560) == (1920, 1440)
+
+
+def test_1080p_desktop_behaviour_is_unchanged():
+    from cs2archive.capture_res import capture_size_for_aspect
+
+    assert capture_size_for_aspect("16:9", max_height=1080, max_width=1920) == (1920, 1080)
+    assert capture_size_for_aspect("4:3", max_height=1080, max_width=1920) == (1440, 1080)
+
+
+def test_capture_never_exceeds_the_export_target():
+    from cs2archive.capture_res import capture_size_for_aspect
+
+    # a 4K desktop must not capture 4K — that would only be downscaled again
+    assert capture_size_for_aspect("16:9", max_height=2160, max_width=3840) == (2560, 1440)

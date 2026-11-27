@@ -29,6 +29,7 @@ from pathlib import Path
 from cs2archive.shorts.allstar_pool import (
     DEFAULT_DAYS, EVIDENCE_DB, PROBE, SNAPSHOTS, eligible_clips,
 )
+from cs2archive.shorts import kill_density
 
 ROOT = Path(__file__).resolve().parents[2]
 PICKER_DIR = ROOT / ".data" / "allstar_picker"
@@ -215,12 +216,20 @@ def facts_summary(facts: dict | None) -> dict | None:
     weapons = sorted({str(k.get("weapon")) for k in kills if k.get("weapon")})
     victim_weapons = sorted({str(k.get("victim_weapon")) for k in kills if k.get("victim_weapon")})
     series = facts.get("series") or []
+    gaps = facts.get("gaps_seconds") or []
+    kill_count = facts.get("player_kills_in_round") or 0
     return {
         "player_kills_in_round": facts.get("player_kills_in_round"),
         "all_kills_in_round": facts.get("all_kills_in_round"),
         "headshots": facts.get("headshots"),
         "kill_span_seconds": facts.get("kill_span_seconds"),
         "gaps_seconds": facts.get("gaps_seconds"),
+        # Density decides before labels do: a 5-kill "ace" spread over 45s is
+        # five cleanups, not one clip. Same rule the hook scorer applies.
+        "seconds_per_kill": kill_density.seconds_per_kill(
+            facts.get("kill_span_seconds") or 0.0, kill_count),
+        "max_gap_seconds": kill_density.max_gap_seconds(gaps),
+        "dead_air_seconds": kill_density.dead_air_seconds(gaps),
         "buy": facts.get("buy"),
         "is_pistol": facts.get("is_pistol"),
         "deficit_at_start": facts.get("deficit_at_start"),
@@ -249,15 +258,26 @@ def build_nominations(
     db: Path = EVIDENCE_DB,
     cache: Path = TIMELINES,
     demos_root: Path | None = None,
+    exclude: set[str] | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Eligible clips, top ``limit`` by views, each with a demo-facts summary.
 
     The full facts are attached under ``facts`` on each nomination so
     :func:`write_nominations` can split them into their own files.
+
+    ``exclude`` drops clip ids the caller has already rendered. The pool's own
+    exclusion is upload-driven (``clip_identity_links`` is written when a Short
+    is published), so a rendered-but-not-yet-uploaded clip is still eligible
+    there and would otherwise be re-nominated on the next pick.
     """
     now = now or datetime.now(timezone.utc)
     clips, pool_stats = eligible_clips(days, out=out, snapshots=snapshots, db=db, now=now)
+    if exclude:
+        skip = {str(c) for c in exclude}
+        dropped = [c for c in clips if str(c.get("clip_id") or "") in skip]
+        clips = [c for c in clips if str(c.get("clip_id") or "") not in skip]
+        pool_stats = {**pool_stats, "excluded_by_caller": len(dropped)}
     folders = demo_folders(demos_root)
     shown = clips[:limit] if limit else clips
 
@@ -353,10 +373,14 @@ def main() -> int:
     ap.add_argument("--snapshots", type=Path, default=SNAPSHOTS)
     ap.add_argument("--db", type=Path, default=EVIDENCE_DB)
     ap.add_argument("--cache", type=Path, default=TIMELINES)
+    ap.add_argument("--exclude", type=str, default="",
+                    help="Comma-separated Allstar clip ids to drop (already rendered)")
     args = ap.parse_args()
 
+    exclude = {c.strip() for c in args.exclude.split(",") if c.strip()}
     payload = build_nominations(args.days, args.limit, out=args.probe,
-                                snapshots=args.snapshots, db=args.db, cache=args.cache)
+                                snapshots=args.snapshots, db=args.db, cache=args.cache,
+                                exclude=exclude)
     stamp = datetime.now(timezone.utc).date().isoformat()
     dest = args.out or (PICKER_DIR / f"nominations_{stamp}.json")
     written = write_nominations(payload, dest, facts_dir=args.facts_dir)

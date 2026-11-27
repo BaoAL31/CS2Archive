@@ -41,6 +41,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 from cs2archive.shorts.build_short_timeline import build_short_timeline  # noqa: E402
+from cs2archive.shorts.kill_density import DEAD_AIR_GRACE_S  # noqa: E402
 from cs2archive.highlights.build_action_timeline import (  # noqa: E402
     pov_action_slice,
 )
@@ -898,7 +899,6 @@ def segment_quality(window_kills: list[int], moment: dict,
 KILL_POINTS = 900.0              # dominant term: more kills on screen wins
 KILL_HS_FLAT = 50.0              # a headshot reads as cleaner aim
 COMPRESSION_MAX = 400.0          # per adjacent kill pair, scaled by how tight
-DEAD_AIR_GRACE_S = 3.0           # gaps above this are dead time in the clip
 DEAD_AIR_PENALTY_PER_S = 60.0
 
 

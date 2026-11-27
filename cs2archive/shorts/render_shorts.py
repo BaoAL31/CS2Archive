@@ -75,9 +75,22 @@ OUT_WIDTH = 1080
 OUT_HEIGHT = 1920
 CSDM_RECORD_FRAMERATE = 60
 
-KILLFEED_CROP_W = 300
-KILLFEED_CROP_H = 170
-KILLFEED_CROP_Y = 50
+# Kill-feed crop, expressed as fractions of the SOURCE HEIGHT. CS2's HUD
+# scales with vertical resolution, so both the feed's pixel size and its
+# offset from the top-right corner track height, not width. Measured on
+# 1800x1440 (4 entries: x 1461..1788, y 90..253, 42px pitch) and 1920x1080
+# (3 entries: x 1655..1915, y 72..166, 33px pitch). The box below covers a
+# full 5-entry feed (CS2's maximum) with margin on every side, so neither the
+# attacker name on the left nor the newest kill at the bottom is clipped.
+KILLFEED_CROP_W_FRAC = 0.26
+KILLFEED_CROP_H_FRAC = 0.17
+KILLFEED_CROP_Y_FRAC = 0.055
+# Canvas-side breathing room around the banner, and the fraction of the
+# blurred header band it may occupy. Without these the banner is stretched to
+# the full canvas width and glued to y=0, which reads as a slab rather than a
+# badge.
+KILLFEED_MARGIN = 16
+KILLFEED_BAND_FRAC = 0.91
 
 AVATAR_DIR = _PROJECT_ROOT / "demos" / "avatars"
 AVATAR_EXTS = (".png", ".jpg", ".jpeg", ".webp")
@@ -602,17 +615,38 @@ def _find_sequence_files(search_dir: Path, num_expected: int, shorts: list[dict]
     return []
 
 
-def _render_kill_feed_pip(src: Path, dst: Path, src_width: int = _DEFAULT_SRC_WIDTH, use_cpu: bool = False) -> None:
+def _killfeed_crop_box(src_width: int, src_height: int) -> tuple[int, int, int, int]:
+    """Return ``(w, h, x, y)`` of the kill-feed crop for a source of this size.
+
+    Anchored to the top-right corner and sized from the source *height* (see
+    ``KILLFEED_CROP_*_FRAC``), so the same box works for every capture
+    resolution the pipeline produces (1440x1080, 1800x1440, 1920x1080, ...).
+    """
+    w = max(1, round(src_height * KILLFEED_CROP_W_FRAC))
+    h = max(1, round(src_height * KILLFEED_CROP_H_FRAC))
+    y = max(0, round(src_height * KILLFEED_CROP_Y_FRAC))
+    w = min(w, src_width)
+    h = min(h, max(1, src_height - y))
+    return w, h, src_width - w, y
+
+
+def _render_kill_feed_pip(
+    src: Path,
+    dst: Path,
+    src_width: int = _DEFAULT_SRC_WIDTH,
+    src_height: int = _DEFAULT_SRC_HEIGHT,
+    use_cpu: bool = False,
+) -> None:
     """Pre-render the kill-feed PiP from the source segment.
 
-    Crops the top band of the source (KILLFEED_CROP_W x KILLFEED_CROP_H at
-    y=0) at native resolution — no rescaling, so no resampling artifacts.
+    Crops the top-right corner of the source (``_killfeed_crop_box``) at native
+    resolution — no rescaling, so no resampling artifacts.
     Encode is GPU (h264_nvenc) or CPU (libx264) depending on *use_cpu*.
     Single ffmpeg call; the result is fed into ``_composite_9x16`` as input
     [1:v] so the final composite remains a single encode pass.
     """
-    kf_x = src_width - KILLFEED_CROP_W
-    vf = f"crop={KILLFEED_CROP_W}:{KILLFEED_CROP_H}:{kf_x}:{KILLFEED_CROP_Y}"
+    kf_w, kf_h, kf_x, kf_y = _killfeed_crop_box(src_width, src_height)
+    vf = f"crop={kf_w}:{kf_h}:{kf_x}:{kf_y}"
     if use_cpu:
         vcodec = ["-c:v", "libx264", "-crf", "16", "-preset", "medium"]
     else:
@@ -627,7 +661,7 @@ def _render_kill_feed_pip(src: Path, dst: Path, src_width: int = _DEFAULT_SRC_WI
         str(dst),
     ]
 
-    _dbg("kf", f"{src.name}: crop {KILLFEED_CROP_W}x{KILLFEED_CROP_H}@{kf_x},{KILLFEED_CROP_Y} (native, no scale)")
+    _dbg("kf", f"{src.name}: crop {kf_w}x{kf_h}@{kf_x},{kf_y} (native, no scale)")
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
         raise RuntimeError(
@@ -675,10 +709,11 @@ def _composite_9x16(
     to 16:9 before compositing — ``setsar=1`` ensures the DAR is square so
     ffmpeg doesn't pillarbox/unsquish downstream.
 
-    Kill-feed PiP (when ``kill_feed=True``, default): direct native crop from
-    the source (no per‑PiP scaling) overlaid at top‑right of the foreground
-    footage. Carved from [0:v] so it sits on the same source timeline as
-    bg/fg — downstream overlays are on the final 1080×1920 canvas.
+    Kill-feed PiP (when ``kill_feed=True``, default): native crop of the
+    source's top-right corner (``_killfeed_crop_box``) scaled to fit inside the
+    blurred header band with ``KILLFEED_MARGIN`` clearance, overlaid at the
+    top-right of the canvas. Carved from [0:v] so it sits on the same source
+    timeline as bg/fg — downstream overlays are on the final 1080×1920 canvas.
 
     Player avatar (when ``avatar_path`` is given): the transparent cutout is
     overlaid at the bottom-centre of the 1080×1920 canvas, scaled to a target
@@ -756,27 +791,29 @@ def _composite_9x16(
         bg_chain += f",eq=brightness={round(darken_factor - 1.0, 3)}"
 
     if kill_feed:
-        pip_w = KILLFEED_CROP_W
-        pip_h = KILLFEED_CROP_H
-        
+        pip_w, pip_h, _pip_crop_x, _pip_crop_y = _killfeed_crop_box(src_width, src_height)
+
         actual_pip_scale = pip_scale
         if actual_pip_scale <= 0.0 and scale != 1.0 and fg_top > 0:
-            # Default: fill the full canvas width, capped at the header band height.
-            width_limit = OUT_WIDTH / pip_w
-            height_limit = fg_top / pip_h
+            # Fit inside the blurred header band with KILLFEED_MARGIN of
+            # clearance on every side, so the banner reads as a badge instead
+            # of a full-width slab glued to the canvas edge.
+            band_cap = max(1, round(fg_top * KILLFEED_BAND_FRAC) - 2 * KILLFEED_MARGIN)
+            width_limit = (OUT_WIDTH - 2 * KILLFEED_MARGIN) / pip_w
+            height_limit = band_cap / pip_h
             actual_pip_scale = min(width_limit, height_limit)
         elif actual_pip_scale <= 0.0:
             actual_pip_scale = 1.0
-            
+
         scaled_pip_w = int(pip_w * actual_pip_scale)
         scaled_pip_h = int(pip_h * actual_pip_scale)
-        pip_x = OUT_WIDTH - scaled_pip_w
-        
+        pip_x = OUT_WIDTH - scaled_pip_w - KILLFEED_MARGIN
+
         # Place it vertically centered inside the top blurred banner
         if scale != 1.0 and fg_top > scaled_pip_h:
             pip_y = (fg_top - scaled_pip_h) // 2
         else:
-            pip_y = 0
+            pip_y = KILLFEED_MARGIN
 
         cmd = [
             FFMPEG, "-y", *hwaccel_prefix,
@@ -797,10 +834,10 @@ def _composite_9x16(
                 f"[tmp]{pip_in}overlay={pip_x}:{pip_y}[out]"
             )
         else:
-            pip_chain = (
-                f"[pip_src]crop={pip_w}:{pip_h}:"
-                f"{stretched_w - pip_w}:{KILLFEED_CROP_Y}"
-            )
+            # Inline crop runs on the (possibly pre-stretched) base, so derive
+            # the box from the stretched dimensions — same height, wider frame.
+            in_w, in_h, in_x, in_y = _killfeed_crop_box(stretched_w, stretched_h)
+            pip_chain = f"[pip_src]crop={in_w}:{in_h}:{in_x}:{in_y}"
             if actual_pip_scale != 1.0:
                 pip_chain += f",scale={scaled_pip_w}:{scaled_pip_h}"
             pip_chain += "[pip];"
@@ -1054,7 +1091,7 @@ def render_shorts(
                 continue
         kf_path = segments_dir / f"{seg_file.stem}-kill_feed.mp4"
         if not kf_path.exists() or kf_path.stat().st_size < 1_048_576:
-            _render_kill_feed_pip(seg_file, kf_path, src_w, use_cpu=use_cpu)
+            _render_kill_feed_pip(seg_file, kf_path, src_w, src_h, use_cpu=use_cpu)
 
         avatar_path = None
         if avatar:

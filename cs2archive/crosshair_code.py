@@ -32,7 +32,81 @@ def _sharecode_to_bytes(code: str) -> list[int]:
     hex_str = hex(total)[2:].zfill(36)
     return [int(hex_str[i:i+2], 16) for i in range(0, len(hex_str), 2)]
 
+
+# ── CS2 "cs2-v1" share codes (CS2 >= 2026-09-30) ────────────────────────────
+# "CS" + 44 base-57 chars -> exactly 32 bytes (layout documented upstream in
+# akiver/csgo-sharecode src/crosshair.ts). The pre-2026 "CSGO-xxxxx-..." codes
+# stopped importing in CS2 that patch, and until this decoder existed EVERY POV
+# fell back to prosettings: two players whose prosettings rows are identical
+# (b1t and YEKINDAR are both length 2 / thickness 2 / gap 1) therefore rendered
+# the same generic crosshair (2026-11-13).
+_CS2_PREFIX = "CS"
+_CS2_CHAR_COUNT = 44
+_CS2_BYTE_LENGTH = 32
+_CS2_FORMAT_VERSION = 1
+
+
+def is_cs2_share_code(code: str) -> bool:
+    """True for the dash-less ``CS``-prefixed 46-char CS2 code."""
+    c = (code or "").strip()
+    return (len(c) == len(_CS2_PREFIX) + _CS2_CHAR_COUNT
+            and c.startswith(_CS2_PREFIX)
+            and all(ch in _DICT for ch in c[len(_CS2_PREFIX):]))
+
+
+def _cs2_chars_to_bytes(body: str) -> list[int]:
+    total = 0
+    for ch in reversed(body):
+        total = total * _DICT_LEN + _DICT.index(ch)
+    return list(total.to_bytes(_CS2_BYTE_LENGTH, "big"))
+
+
+def decode_cs2_crosshair(code: str) -> dict:
+    """Decode a ``cs2-v1`` crosshair share code into our internal dict."""
+    c = (code or "").strip()
+    if not is_cs2_share_code(c):
+        raise ValueError("not a CS2 share code")
+    b = _cs2_chars_to_bytes(c[len(_CS2_PREFIX):])
+    if b[0] != (sum(b[1:]) & 0xFF):
+        raise ValueError("checksum mismatch")
+    if b[1] != _CS2_FORMAT_VERSION:
+        raise ValueError(f"unsupported crosshair code version {b[1]}")
+    screen_height = b[2] | (b[3] << 8)
+    if screen_height == 0:
+        raise ValueError("crosshair code has no screen height")
+    bits = b[18] | (b[19] << 8) | (b[20] << 16) | (b[21] << 24)
+    outline_mode = b[13] >> 6
+    return {
+        "style": min(b[4] & 0x1F, 9),
+        "followRecoil": bool(b[4] & 0x20),
+        "centerDotEnabled": bool(b[4] & 0x40),
+        "tStyleEnabled": bool(b[4] & 0x80),
+        "red": b[5], "green": b[6], "blue": b[7], "alpha": b[8],
+        "outlineRed": b[9], "outlineGreen": b[10], "outlineBlue": b[11],
+        "outlineAlpha": b[12],
+        "outlineMode": outline_mode,
+        "thickness": min(b[13] & 0x3F, 32),
+        "gap": ((b[14] | (b[15] << 8)) << 16 >> 16),   # signed 16-bit
+        "length": b[16],
+        "dynamicSpreadLimit": b[17],
+        "splitDistance": bits & 0x7F,
+        "innerSplitAlpha": ((bits >> 7) & 0x7F) / 100.0,
+        "outerSplitAlpha": (((bits >> 14) & 0x7F) + 30) / 100.0,
+        "splitSizeRatio": ((bits >> 21) & 0x7F) / 100.0,
+        "screenHeight": screen_height,
+        "scopeDotScale": (b[22] + 10) / 100.0,
+        "scopeDotUseCrosshairColor": bool((bits >> 28) & 1),
+        # Aliases the shared convar writer expects (legacy decode shape). A
+        # cs2-v1 code carries explicit RGB, so it is always a "custom" colour.
+        "color": 5,
+        "outlineEnabled": outline_mode != 0,
+        "alphaEnabled": True,
+    }
+
+
 def decode_crosshair(code: str) -> dict:
+    if is_cs2_share_code(code):
+        return decode_cs2_crosshair(code)
     b = _sharecode_to_bytes(code)
     size = sum(b[1:]) % 256
     if b[0] != size:
@@ -177,6 +251,8 @@ def crosshair_to_convars(ch: dict, *, screen_height: int = 1440) -> list[str]:
             length, thickness, gap, screen_height=screen_height,
         )
     else:
+        # Pixel values are used verbatim — no screen-height scaling. Scaling
+        # made rendered crosshairs bigger than the player's own POV.
         length_i = max(0, min(255, int(round(length))))
         thickness_i = max(0, min(31, int(round(thickness))))
         gap_i = max(0, min(128, int(round(gap))))
