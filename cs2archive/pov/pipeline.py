@@ -11,7 +11,7 @@ Usage:
   1 = analyze    csdm analyze the demo
   2 = render     Render all rounds as POV clips
   3 = concat     Concatenate rounds; raw-only copies combined to youtube/
-  4 = overlay    Util-cam PiPs + lineup freezes (default product; skipped with --raw-only)
+  4 = overlay    Util-cam PiPs + input overlay (default product; skipped with --raw-only)
   5 = outro      Generate 5s silent outro, concat onto video.mp4
   6 = thumbnail  Generate 1280x720 thumbnail + write upload_meta.json
   7 = cleanup    Remove renders folder + pipeline state
@@ -55,7 +55,13 @@ from cs2archive.pov.round_windows import (
 )
 
 apply_runtime_env()
-from huggingface_hub import hf_hub_download
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    # The Windows conda env carries huggingface_hub; minimal Linux envs may not.
+    # HF demo pull is optional — _ensure_demo already degrades to CloakBrowser,
+    # so keep importing the pipeline instead of failing at module load.
+    hf_hub_download = None  # type: ignore[assignment]
 STATE_DIR = PROJECT_ROOT / ".pipeline"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 os.chdir(str(PROJECT_ROOT))
@@ -145,8 +151,14 @@ def acquire_global_lock() -> object:
     fd = os.open(str(GLOBAL_LOCK_PATH),
                  os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        import msvcrt
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            # POSIX: advisory flock, released by the OS on any exit (mirrors
+            # the listener's SingleInstance lock on Windows/POSIX).
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (ImportError, OSError):
         os.close(fd)
         fail(0, "PIPELINE_ALREADY_RUNNING",
@@ -441,7 +453,6 @@ _DEFAULT_OVERLAY_LOOK = {
     "style": "auto",
     "anim": "instant",
     "keyboard": True,
-    "freeze": False,
     "straightforward_filter": False,
 }
 
@@ -452,15 +463,15 @@ def _overlay_look(args) -> dict:
     These are not sync inputs — ``_overlay_inputs_hash`` covers those — but
     they still decide whether an existing overlay video is the one that was
     asked for: a different button preset, press animation, keyboard on/off,
-    freeze pass or straightforward-throw filter produces a different picture
+    straightforward-throw filter produces a different picture
     from the same combined.mp4. Values mirror exactly what ``step_overlay``
     passes to ``run_overlay``.
+
     """
     return {
         "style": getattr(args, "overlay_style", None) or _DEFAULT_OVERLAY_LOOK["style"],
         "anim": getattr(args, "overlay_anim", None) or _DEFAULT_OVERLAY_LOOK["anim"],
         "keyboard": bool(getattr(args, "keyboard", _DEFAULT_OVERLAY_LOOK["keyboard"])),
-        "freeze": bool(getattr(args, "freeze", _DEFAULT_OVERLAY_LOOK["freeze"])),
         "straightforward_filter": bool(getattr(
             args, "straightforward_filter",
             _DEFAULT_OVERLAY_LOOK["straightforward_filter"])),
@@ -483,6 +494,7 @@ def _overlay_look_matches(youtube_dir: Path, look: dict) -> bool:
         recorded = json.loads(stamp.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
+    recorded.pop("size", None)  # legacy key from a short-lived canvas stamp
     return recorded == look
 
 
@@ -722,6 +734,9 @@ class Pipeline:
             print(f"  [HF] Demo not found locally. Downloading from {hf_repo}...")
             print(f"       hf://{hf_repo}/{hf_remote}")
             try:
+                if hf_hub_download is None:
+                    raise RuntimeError(
+                        "huggingface_hub is not installed; HF demo download unavailable")
                 cached = hf_hub_download(
                     repo_id=hf_repo,
                     filename=hf_remote,
@@ -779,29 +794,33 @@ class Pipeline:
         combined = render_dir / "combined.mp4"
         if combined.is_file() and combined.stat().st_size > 100 * 1024 * 1024:
             # combined.mp4 only exists after step 3 (concat) has run, so step 2
-            # (render) is complete. Step 3 (concat/scale) is ONLY complete if
-            # combined.mp4 is at the target export resolution (2560x1440).
-            # If a scale encode aborts mid-way, combined.mp4 is left at the
-            # NATIVE render resolution — treating that as "step 3 done" would
-            # skip the scale and ship an unscaled (e.g. 1280x960) video.
+            # (render) is complete. The overlay path keeps the master at the
+            # capture resolution (it stretches at delivery), so the file on disk
+            # IS the finished concat — but a raw-only run resizes here, and an
+            # aborted resize would leave it at the capture resolution, so step 3
+            # must re-run in that case.
             from cs2archive.pov.concat_rounds import _get_resolution
 
-            FINAL_W = int(getattr(self.args, "width", None) or 2560)
-            FINAL_H = int(getattr(self.args, "height", None) or 1440)
             w, h = _get_resolution(combined)
-            if (w, h) == (FINAL_W, FINAL_H):
-                print(f"  [skip] render + scale complete: {combined.name} "
+            if self.skip_overlay:
+                from cs2archive.capture_res import delivery_size
+
+                wanted = delivery_size()
+            else:
+                wanted = (w, h)
+            if (w, h) == wanted:
+                print(f"  [skip] render + concat complete: {combined.name} "
                       f"({combined.stat().st_size // 1024 // 1024} MB, {w}x{h})")
                 if self.start_step <= 3:
                     self.start_step = 4
                     self.state["step"] = 4
                     save_state(self.run_id, self.state)
             else:
-                # Scale incomplete — force step 3 (concat/scale) to re-run,
-                # even if stale state claimed a later step. Step 2 stays
-                # skipped (combined exists => render done).
-                print(f"  [resume] combined.mp4 is {w}x{h} (native, not scaled to "
-                      f"{FINAL_W}x{FINAL_H}) -- step 3 (concat/scale) will re-run")
+                # Explicit resize incomplete — force step 3 to re-run, even if
+                # stale state claimed a later step. Step 2 stays skipped
+                # (combined exists => render done).
+                print(f"  [resume] combined.mp4 is {w}x{h}, not the requested "
+                      f"{wanted[0]}x{wanted[1]} -- step 3 (concat) will re-run")
                 if self.start_step != 3:
                     self.start_step = 3
             return
@@ -945,7 +964,8 @@ class Pipeline:
             monitor = ResourceMonitor(
                 out, interval=float(getattr(self.args, "resource_interval", 5.0)),
                 disk_path=PROJECT_ROOT,
-                process_interval=float(getattr(self.args, "resource_process_interval", 60.0)))
+                process_interval=float(getattr(self.args, "resource_process_interval", 60.0)),
+                capture_dir=Path(settings.cs2_cfg_dir).parent)
             monitor.start()
             self._resource_monitor = monitor
             print(f"  [resources] recording GPU/CPU/disk -> {out}")
@@ -1147,51 +1167,57 @@ class Pipeline:
         if not self.demo_path or not self.demo_path.exists():
             fail(2, "RENDER_DEMO_MISSING", f"demo not found: {self.demo_path}")
 
-        from cs2archive.pov.render_version_check import (
-            RenderVersionError,
-            assert_render_versions,
-            ensure_hlae_for_cs2,
-        )
-
-        # Adapt HLAE to the running CS2 BEFORE gating. render_pov does this too,
-        # but the gate below runs first and used to fail on a settings.json left
-        # over from a previous CS2 build — the auto-adapt sat one layer deeper
-        # and never executed (three wasted daemon cycles, 2026-11-05).
-        if ensure_hlae_for_cs2() is None:
-            fail(2, "RENDER_NO_HLAE_INSTALLED",
-                 "no HLAE under ~/.csdm/hlae-versions — install one from "
-                 "https://github.com/advancedfx/advancedfx/releases")
-
-        try:
-            vers = assert_render_versions(self.demo_path)
-            print(
-                f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
-                f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+        if os.name == "nt":
+            from cs2archive.pov.render_version_check import (
+                RenderVersionError,
+                assert_render_versions,
+                ensure_hlae_for_cs2,
             )
-            if vers.get("hlae_path"):
-                print(f"  [OK] HLAE path: {vers['hlae_path']}")
-        except RenderVersionError as e:
-            fail(2, e.code, e.message)
+
+            # Adapt HLAE to the running CS2 BEFORE gating. render_pov does this too,
+            # but the gate below runs first and used to fail on a settings.json left
+            # over from a previous CS2 build — the auto-adapt sat one layer deeper
+            # and never executed (three wasted daemon cycles, 2026-11-05).
+            if ensure_hlae_for_cs2() is None:
+                fail(2, "RENDER_NO_HLAE_INSTALLED",
+                     "no HLAE under ~/.csdm/hlae-versions — install one from "
+                     "https://github.com/advancedfx/advancedfx/releases")
+
+            try:
+                vers = assert_render_versions(self.demo_path)
+                print(
+                    f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
+                    f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+                )
+                if vers.get("hlae_path"):
+                    print(f"  [OK] HLAE path: {vers['hlae_path']}")
+            except RenderVersionError as e:
+                fail(2, e.code, e.message)
+
+            nvcheck = subprocess.run(
+                [
+                    settings.ffmpeg_exe,
+                    "-y", "-f", "lavfi", "-i", "color=c=red:s=2560x1440:d=1",
+                    "-c:v", "h264_nvenc", "-rc", "vbr_hq", "-b:v", "0", "-cq", "15",
+                    "-preset", "p7", "-f", "null", "-",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            if nvcheck.returncode != 0:
+                fail(2, "RENDER_NO_NVENC",
+                     "h264_nvenc not available in ffmpeg. Install NVIDIA GPU drivers + NVENC-enabled ffmpeg.")
+
+            steam_check = subprocess.run(["tasklist", "/FI", "IMAGENAME eq steam.exe"],
+                                         capture_output=True, text=True, timeout=10)
+            if "steam.exe" not in steam_check.stdout:
+                fail(2, "RENDER_STEAM_NOT_RUNNING", "Steam must be running before rendering")
+        else:
+            # Linux uses CSDM's native CS2 startmovie + libx264 path. HLAE, PE
+            # version reads, NVENC and tasklist are Windows-only gates.
+            print("  [OK] render gates: Linux CS + libx264 "
+                  "(HLAE/NVENC/PE/tasklist checks skipped)")
 
         _minimize_cs2()
-
-        nvcheck = subprocess.run(
-            [
-                settings.ffmpeg_exe,
-                "-y", "-f", "lavfi", "-i", "color=c=red:s=2560x1440:d=1",
-                "-c:v", "h264_nvenc", "-rc", "vbr_hq", "-b:v", "0", "-cq", "15",
-                "-preset", "p7", "-f", "null", "-",
-            ],
-            capture_output=True, text=True, timeout=30,
-        )
-        if nvcheck.returncode != 0:
-            fail(2, "RENDER_NO_NVENC",
-                 f"h264_nvenc not available in ffmpeg. Install NVIDIA GPU drivers + NVENC-enabled ffmpeg.")
-
-        steam_check = subprocess.run(["tasklist", "/FI", "IMAGENAME eq steam.exe"],
-                                     capture_output=True, text=True, timeout=10)
-        if "steam.exe" not in steam_check.stdout:
-            fail(2, "RENDER_STEAM_NOT_RUNNING", "Steam must be running before rendering")
 
         skip_failed = getattr(self.args, "skip_failed_rounds", False)
         export_w = int(getattr(self.args, "width", None) or 0)
@@ -1207,17 +1233,25 @@ class Pipeline:
             render_args += ["--voice-indicators", self._voice_indicator_style()]
         if skip_failed:
             render_args += ["--skip-failed-rounds"]
-        # Capture resolution comes from the aspect-correct machine maximum
-        # (CR-17): the pro's own in-game resolution is ignored, only its aspect
-        # ratio survives. Concat stretches that native frame to the 16:9 export
-        # (default 2560x1440). CLI --width/--height still overrides.
-        from cs2archive.capture_res import capture_size_for_aspect
+        # Capture resolution is the pro's own prosettings resolution
+        # (capture_res.capture_size_for_player), scaled down only to fit this
+        # machine; it is ALSO the delivered size — nothing rescales the master.
+        # CLI --width/--height still overrides.
+        from cs2archive.capture_res import (
+            capture_size_for_aspect,
+            capture_size_for_player,
+        )
 
-        aspect = self.meta.get("aspect_ratio") or self.meta.get("resolution") or ""
-        if not aspect:
-            acct = self._account_record()
-            aspect = str(acct.get("aspect_ratio") or acct.get("resolution") or "")
-        cap_w, cap_h = capture_size_for_aspect(aspect)
+        acct = self._account_record()
+        _size = capture_size_for_player(acct or {})
+        if _size:
+            cap_w, cap_h = _size
+        else:
+            aspect = (self.meta.get("aspect_ratio")
+                      or self.meta.get("resolution")
+                      or str((acct or {}).get("aspect_ratio")
+                             or (acct or {}).get("resolution") or ""))
+            cap_w, cap_h = capture_size_for_aspect(aspect)
         if export_w >= 800 and export_h >= 600:
             hlae_w, hlae_h = export_w, export_h
         else:
@@ -1226,10 +1260,12 @@ class Pipeline:
         if export_w >= 800 and export_h >= 600:
             print(f"  [capture] {hlae_w}x{hlae_h} (CLI --width/--height)")
         else:
+            from cs2archive.capture_res import delivery_size
+
+            _dw, _dh = delivery_size()
             print(f"  [capture] {hlae_w}x{hlae_h} "
                   f"{self.meta.get('aspect_ratio', '')} "
-                  f"(aspect-correct machine max; pro resolution ignored; "
-                  f"concat stretches to export)")
+                  f"(the pro's own resolution; delivered stretched to {_dw}x{_dh})")
         player = (self.meta.get("player") or "").strip()
         if player:
             render_args += ["--player", player]
@@ -1693,7 +1729,7 @@ class Pipeline:
         except OSError as e:
             print(f"  [warn] could not stamp overlay inputs ({e})")
         # Record the look this composite was rendered with, so a later run with
-        # a different --overlay-style/--overlay-anim/--keyboard/--freeze
+        # a different --overlay-style/--overlay-anim/--keyboard
         # re-renders instead of reusing a video that looks wrong.
         try:
             (self.youtube_dir / ".overlay_look.json").write_text(
@@ -1701,9 +1737,9 @@ class Pipeline:
                 encoding="utf-8")
         except OSError as e:
             print(f"  [warn] could not stamp overlay look ({e})")
-        # The overlay timeline includes freeze holds — the work dir's sidecar
-        # is the expanded one. The render-dir original (unexpanded) must NOT
-        # win: downstream tick mapping (thumbnail kill frame) would drift.
+        # The work dir's sidecar is the one the composite was actually made
+        # from; the render-dir original must NOT win, or downstream tick
+        # mapping (thumbnail kill frame) would drift.
         work_sidecar = overlay.parent / "video.round_offsets.json"
         body_sidecar = self.youtube_dir / "video.body.round_offsets.json"
         # A stale body sidecar would describe the PREVIOUS overlay's timeline,
@@ -1711,8 +1747,7 @@ class Pipeline:
         body_sidecar.unlink(missing_ok=True)
         if work_sidecar.is_file():
             shutil.copy2(str(work_sidecar), str(body_sidecar))
-            print(f"  [OK] Copied expanded video.round_offsets.json "
-                  f"(freeze windows included)")
+            print(f"  [OK] Copied video.round_offsets.json from the overlay work dir")
         else:
             self._copy_round_offsets(self.youtube_dir)
             if (self.youtube_dir / "video.round_offsets.json").is_file():
@@ -1766,23 +1801,20 @@ class Pipeline:
         skip_failed = getattr(self.args, "skip_failed_rounds", False)
 
         concat_args = ["cs2archive/pov/concat_rounds.py", str(self.render_dir)]
-        export_w = int(getattr(self.args, "width", None) or 0)
-        export_h = int(getattr(self.args, "height", None) or 0)
-        if export_w >= 800 and export_h >= 600:
-            concat_args += ["--width", str(export_w), "--height", str(export_h)]
+        # The overlay encode owns the delivery canvas (it stretches the capture
+        # to 2560x1440 in its one pass). --raw-only has no overlay encode, so
+        # the concat pass has to carry the canvas instead.
+        if self.skip_overlay:
+            from cs2archive.capture_res import delivery_size
+
+            delivery_w, delivery_h = delivery_size()
+            concat_args += ["--width", str(delivery_w), "--height", str(delivery_h)]
+            print(f"  [scale] raw-only: concat delivers {delivery_w}x{delivery_h}")
         scaling = (self.meta.get("scaling_mode") or "").strip()
         if scaling:
             concat_args += ["--scaling-mode", scaling]
         if skip_failed or load_voided_rounds(self.render_dir):
             concat_args += ["--allow-gaps"]
-        # Fold the native -> export upscale into the overlay encode instead of a
-        # separate full-video pass. Only when an overlay will actually run: a
-        # raw-only variant has nothing downstream to scale it, so it must be
-        # scaled here.
-        if not self.skip_overlay:
-            concat_args += ["--defer-scale"]
-        # Swift indicators are already in the captured frames — concat is a
-        # plain concat + scale, no voice work here.
         r = self._run_py(concat_args, timeout=36000)
         if r.returncode != 0:
             fail(3, "CONCAT_FAILED", f"concat_rounds.py exited {r.returncode}")
@@ -1847,15 +1879,18 @@ class Pipeline:
         }
 
     def _overlay_target_size(self, video_path: Path) -> tuple[int, int] | None:
-        """Export size the overlay encode must scale to, or None if already there.
+        """Delivery canvas for the overlay encode: always 2560x1440.
 
-        ``concat_rounds --defer-scale`` leaves the mezzanine at capture
-        resolution so the overlay encode can do the upscale in its own pass.
-        Probing is authoritative: a legacy (already-scaled) mezzanine returns
-        None and the overlay composites at its input size, exactly as before.
+        Every POV ships on the export canvas, whatever CS2 rendered — a 4:3
+        pro's 1280x960 master is stretched to fill 16:9. The stretch is one
+        resample folded into this encode (``scale=W:H``, no aspect preserved),
+        never a second pass over the video. Returns None only when the master
+        already *is* that size (a 16:9 pro captured at 1440p) or when its size
+        cannot be probed.
         """
-        export_w = int(getattr(self.args, "width", None) or 2560)
-        export_h = int(getattr(self.args, "height", None) or 1440)
+        from cs2archive.capture_res import delivery_size
+
+        export_w, export_h = delivery_size()
         try:
             r = subprocess.run(
                 [settings.ffprobe_exe, "-v", "error", "-select_streams", "v:0",
@@ -1869,8 +1904,8 @@ class Pipeline:
             return None
         if (src_w, src_h) == (export_w, export_h):
             return None
-        print(f"  [scale] {src_w}x{src_h} -> {export_w}x{export_h} folded into "
-              f"the overlay encode")
+        print(f"  [scale] {src_w}x{src_h} -> {export_w}x{export_h} (delivery canvas, "
+              f"aspect ignored) folded into the overlay encode")
         return (export_w, export_h)
 
     def _establish_overlay_work_input(
@@ -1988,7 +2023,7 @@ class Pipeline:
         # Skip if the overlay variant already has a valid video (resume from
         # a previous successful run where .overlay_work was cleaned).
         # The requested look (button preset / press animation / keyboard /
-        # freeze / straightforward filter) is part of the resume fingerprint: a
+        # straightforward filter) is part of the resume fingerprint: a
         # matching look reuses the existing composite, a different one
         # re-renders. Previously ANY explicit --overlay-style/--overlay-anim
         # bypassed the cache outright, so re-running with the same pinned look
@@ -2054,10 +2089,6 @@ class Pipeline:
 
         work_dir = self.render_dir / ".overlay_work"
         work_dir.mkdir(parents=True, exist_ok=True)
-        # Deferred upscale: concat left combined.mp4 at capture resolution, so
-        # this encode must scale to the export size. Probe rather than trust a
-        # flag — a legacy (already-scaled) mezzanine needs no scale, and the
-        # probe is what the overlay itself uses to size its canvas.
         target_size = self._overlay_target_size(video_path)
         from cs2archive.overlay.overlay_pov import run_overlay
         from cs2archive.overlay.overlay_utilcams import _ensure_cs2util_data
@@ -2072,7 +2103,6 @@ class Pipeline:
                 util_cams_root=self.render_dir / "utility_cams",
                 work_dir=work_dir,
                 keyboard=bool(getattr(self.args, "keyboard", True)),
-                freeze=bool(getattr(self.args, "freeze", False)),
                 include_straightforward=(not bool(
                     getattr(self.args, "straightforward_filter", False))),
                 overlay_style=getattr(self.args, "overlay_style", None) or "auto",
@@ -2614,10 +2644,25 @@ class Pipeline:
                                     intro_seconds=seg_dur)
 
     def _ensure_outro(self, pov_video: Path) -> Path:
-        """Generate the 5s silent outro clip (idempotent)."""
+        """Generate the 5s silent outro clip (idempotent, profile-checked).
+
+        The card is stream-copied into the final join, so an existing outro
+        from a run with a different capture resolution is unusable — assembly
+        refuses a mixed join, and the whole run dies at step 5 (measured
+        2026-12-06: a 1920x1440 card from the previous capture against a
+        1280x960 body, ``ASSEMBLE_VIDEO_INCOMPATIBLE``). Byte count is not
+        enough; the picture profile has to match too.
+        """
         outro = self.youtube_dir / "outro.mp4"
         if outro.is_file() and outro.stat().st_size >= 1000:
-            return outro
+            from cs2archive.pov.assemble_final import probe_video_params
+
+            want = probe_video_params(pov_video)
+            have = probe_video_params(outro)
+            if have is not None and have == want:
+                return outro
+            print(f"  [outro] stale card {have} != body {want} — regenerating")
+            outro.unlink(missing_ok=True)
         self._run_py(["cs2archive/pov/generate_outro.py", str(pov_video)], timeout=120)
         if not outro.is_file():
             fail(5, "OUTRO_CLIP_MISSING", f"outro.mp4 not generated in {self.youtube_dir}")
@@ -2913,7 +2958,7 @@ class Pipeline:
         --keyboard).
 
         For ``variant='overlay'``, the background is a frame from the finished
-        overlay ``video.mp4`` (util-cam PiPs + lineup freezes already baked in)
+        overlay ``video.mp4`` (util-cam PiPs already baked in)
         at the densest POV killfeed tick, mapped via the concat sidecar. No CS2.
         """
         _minimize_cs2()
@@ -3313,14 +3358,6 @@ def main() -> None:
         choices=("instant", "decay", "soft"),
         help="Press animation for --keyboard (default: instant cut; decay/soft "
              "add a short release tail). Non-default forces overlay re-render.",
-    )
-    parser.add_argument(
-        "--freeze",
-        action="store_true",
-        default=False,
-        help="Freeze each unique non-straightforward lineup's aim frame in "
-             "the main POV before the throw in step 4 (default: off — "
-             "sidecar stays pristine).",
     )
     parser.add_argument(
         "--straightforward-filter",

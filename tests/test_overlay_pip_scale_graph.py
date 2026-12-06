@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 import cs2archive.overlay.overlay_pov as op
+from cs2archive import encode
 from cs2archive.overlay.overlay_utilcams import PipClip
 
 SOURCE_LABEL = re.compile(r"^\d+:[vas]")
@@ -132,7 +133,6 @@ def _run_pip_only(pip_work, monkeypatch, *, target_size):
         util_cams_root=pip_work.work / "utility_cams",
         work_dir=pip_work.work,
         keyboard=False,         # PiP-only
-        freeze=False,
         force_rebuild=True,
         target_size=target_size,
     )
@@ -142,7 +142,12 @@ def _run_pip_only(pip_work, monkeypatch, *, target_size):
 def test_pip_only_branch_consumes_the_scale_output(pip_work, monkeypatch, capsys):
     captured = _run_pip_only(pip_work, monkeypatch, target_size=(2560, 1440))
     graph = str(captured["graph"])
-    assert "scale_cuda=2560:1440" in graph
+    # The delivery-canvas scale head is encoder-form dependent: scale_cuda keeps
+    # the frames in VRAM on Windows, VAAPI boxes have no equivalent and use a
+    # software lanczos followed by hwupload.
+    scale_head = ("scale_cuda=2560:1440" if encode.IS_WINDOWS
+                  else "scale=2560:1440:flags=lanczos")
+    assert scale_head in graph
     assert "[__base]" in graph
     assert _disconnected(graph) == [], _disconnected(graph)
     # [0:v] is the scale head's input and nothing else's.

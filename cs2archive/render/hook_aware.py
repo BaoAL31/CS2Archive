@@ -138,6 +138,8 @@ UNKNOWN = ProcessQuery(known=False)
 
 def _taskkill_tree(image_name: str) -> bool:
     """Force-kill a process image and its entire tree. Returns True if it ran."""
+    if os.name != "nt":
+        return False  # Windows taskkill has no POSIX equivalent; no stale image to clear.
     try:
         r = subprocess.run(
             ["taskkill", "/f", "/t", "/im", image_name],
@@ -155,6 +157,10 @@ def _query_process(image_name: str, *, attempts: int = 3, backoff: float = 0.25)
     transiently, and an honest UNKNOWN is worth one retry to avoid. Never returns an empty set
     for a failed query.
     """
+    if os.name != "nt":
+        # No Windows tasklist on Linux. CSDM/HLAE process ownership is tracked by
+        # the launcher, so report a positive absence instead of an unknowable state.
+        return ProcessQuery(known=True, pids=frozenset())
     last_error: str | None = None
     for attempt in range(max(1, attempts)):
         try:
@@ -188,6 +194,8 @@ def _query_process(image_name: str, *, attempts: int = 3, backoff: float = 0.25)
 
 def _query_afx(*, attempts: int = 3, backoff: float = 0.25) -> ProcessQuery:
     """CS2 PIDs that have AfxHookSource2.dll loaded (a hooked HLAE cs2)."""
+    if os.name != "nt":
+        return ProcessQuery(known=True, pids=frozenset())
     last_error: str | None = None
     for attempt in range(max(1, attempts)):
         try:
@@ -253,6 +261,8 @@ def _taskkill_pid(pid: int) -> bool:
     CR-10: the old version swallowed the failure, so a kill that never happened read as success —
     the upstream cause of ``kill_stale_processes`` reporting a false "clean".
     """
+    if os.name != "nt":
+        return False
     try:
         r = subprocess.run(
             ["taskkill", "/f", "/t", "/pid", str(pid)],
@@ -579,7 +589,11 @@ def prepare_steam_hlae(
     overlay = block_steam_overlay(steam_dir)
     launch = ensure_csdm_steam_launch(settings_path)
     still_live = _live_overlay_dlls(steam_dir) if steam_dir.is_dir() else []
-    startup_fix = check_csdm_startup_fix(settings_path, game_dir)
+    # Windows-only: the fix patches CSDM's Windows plugin (``server.dll`` +
+    # ``+csdm_initialize``), so on Linux the settings key never exists and this
+    # check can only ever warn — with advice that cannot be followed.
+    startup_fix = check_csdm_startup_fix(settings_path, game_dir) if os.name == "nt" else None
+    check_startup_fix = os.name == "nt"
     bits = []
     if appids:
         bits.append(f"steam_appid.txt x{len(appids)}")
@@ -587,13 +601,14 @@ def prepare_steam_hlae(
         bits.append("overlay DLLs blocked")
     if launch:
         bits.append("CSDM -steam -insecure -nominidumps +sv_lan 1")
-    if startup_fix is None:
-        bits.append("startup fix active")
-    else:
-        print(f"  [WARN] CSDM startup fix INACTIVE: {startup_fix} — "
-              "the ClientFullyConnect race is live; reinstall with "
-              "`python -m cs2archive.misc.install_csdm_startup_fix install`",
-              flush=True)
+    if check_startup_fix:
+        if startup_fix is None:
+            bits.append("startup fix active")
+        else:
+            print(f"  [WARN] CSDM startup fix INACTIVE: {startup_fix} — "
+                  "the ClientFullyConnect race is live; reinstall with "
+                  "`python -m cs2archive.misc.install_csdm_startup_fix install`",
+                  flush=True)
     if still_live:
         bits.append(f"STILL LIVE {', '.join(still_live)}")
         print(
@@ -826,6 +841,12 @@ def run_csdm_hook_aware(
                         if new_video_appeared(output_dir, before, min_video_bytes):
                             engaged = True
                         break
+                    if os.name != "nt":
+                        # Linux uses CSDM's native CS startmovie path: no HLAE
+                        # hook, no AfxHookSource2, no tasklist. Just wait for the
+                        # sequence file or process exit.
+                        time.sleep(0.5)
+                        continue
                     afx = _query_afx()
                     verdict = classify_hook_poll(
                         afx, unknown_streak=unknown_polls, hooked_at=hooked_at,

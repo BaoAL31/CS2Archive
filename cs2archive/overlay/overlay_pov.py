@@ -97,18 +97,6 @@ from cs2archive.overlay.overlay_utilcams import (
     _render_throw_flight_clips,
     _count_expected_flight_clips,
 )
-from cs2archive.overlay.lineup_freeze import (
-    apply_freezes_single_pass,
-    classify_throws_straightforward,
-    collapse_frame,
-    compose_freeze_recipe_pngs,
-    expand_frame,
-    expand_offsets_for_freezes,
-    freeze_frame_plan,
-    freeze_specs_for_throws,
-    keep_first_per_util,
-    select_window_throws,
-)
 from cs2archive.overlay.overlay_encode import (
     _overlay_output_valid,
     _resume_overlay_output,
@@ -509,7 +497,6 @@ def _extract_keyboard_states(
     round_offsets: dict[int, float] | None = None,
     round_tick_ranges: dict[int, tuple[int, int]] | None = None,
     round_video_duration: dict[int, float] | None = None,
-    freeze_plan: dict[str, Any] | None = None,
 ) -> dict[str, list[int]]:
     """Extract full keyboard states using demoparser2 with per-column booleans.
 
@@ -519,11 +506,6 @@ def _extract_keyboard_states(
     When round_offsets and round_tick_ranges are provided, maps each video
     frame to the correct round and demo tick using the sidecar data from
     concat_rounds.py. This handles concatenated multi-round videos correctly.
-
-    ``freeze_plan`` (from :func:`overlay.lineup_freeze.freeze_frame_plan`)
-    collapses each FROZEN video frame back to the pristine timeline first, so
-    the sidecar inputs must be the PRE-freeze offsets/durations. Without it a
-    frame after a hold reads the wrong tick and the keys lag.
 
     Returns per_signal frame lists (0/1 per frame).
     """
@@ -615,10 +597,7 @@ def _extract_keyboard_states(
                     round_end_sec[rn] = frame_count / fps
 
         for f_idx in range(frame_count):
-            # Frozen frame -> pristine frame before reading the pristine
-            # sidecar, so a hold does not shift every later key state.
-            orig_idx = collapse_frame(f_idx, freeze_plan) if freeze_plan else f_idx
-            sec = orig_idx / fps
+            sec = f_idx / fps
             # Find round containing this frame second
             pos = bisect_right([round_offsets[r] for r in sorted_rounds], sec)
             if pos == 0:
@@ -818,207 +797,6 @@ def _build_pip_overlay(
     return ";".join(parts), tag
 
 
-def _apply_lineup_freezes(
-    *,
-    video_path: Path,
-    offset_path: Path,
-    demo_path: Path,
-    steam_id: str,
-    round_offsets: dict[int, float],
-    per_round_durations: dict[int, float],
-    round_tick_ranges: dict[int, tuple[int, int]],
-    round_frame_ranges: dict[int, tuple[int, int]],
-    fps: float,
-    width: int,
-    height: int,
-) -> dict[str, Any]:
-    """Freeze pre-pass: hold each kept non-straightforward lineup's aim frame.
-
-    Loads the POV player's throws, classifies straightforwardness, keeps the
-    strongest lineup per util type, and inserts holds into ``video_path``
-    (single ffmpeg pass). Persists expanded offsets + ``freeze_windows`` to
-    ``offset_path``; the caller reloads both after this returns.
-
-    Returns a dict describing the PRISTINE (pre-freeze) timeline so the
-    compositor can map ticks/frames exactly instead of letting the expanded
-    sidecar stretch each frozen round:
-
-    ``{applied, freezes, round_offsets, per_round_durations,
-       round_frame_ranges}``
-
-    ``applied`` False is a no-op (nothing to freeze, or a resume guess); the
-    pristine fields are still populated with whatever timeline this call saw.
-    """
-    def _result(
-        applied: bool,
-        freezes: list[tuple[int, float, str]],
-        offsets: dict[int, float],
-        durations: dict[int, float],
-        ranges: dict[int, tuple[int, int]],
-    ) -> dict[str, Any]:
-        return {
-            "applied": bool(applied),
-            "freezes": [(int(f), float(h)) for f, h, *_ in (freezes or [])],
-            "round_offsets": {int(k): float(v) for k, v in offsets.items()},
-            "per_round_durations": {int(k): float(v) for k, v in durations.items()},
-            "round_frame_ranges": {
-                int(k): (int(v[0]), int(v[1])) for k, v in ranges.items()
-            },
-        }
-
-    if not round_tick_ranges or not round_frame_ranges:
-        return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-    throws = _load_player_throws(demo_path, steam_id, 0, 0)
-    if throws is None:
-        _ensure_cs2util_data(demo_path)
-        throws = _load_player_throws(demo_path, steam_id, 0, 0)
-        if throws is None:
-            _log("  [freeze] no CS2UtilArchive throw data — skipping freeze pre-pass")
-            return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-    renderable = [
-        t for t in throws
-        if str(t.get("util_type", "")).lower() != "decoy"
-        and bool(t.get("is_renderable", True))
-    ]
-    if not renderable:
-        return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-    windowed = select_window_throws(renderable, round_tick_ranges)
-    if not windowed:
-        return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-    first = windowed[0]
-    map_name = str(first.get("map_name") or first.get("map") or "")
-    data_dir = _find_demo_data_dir(demo_path)
-    straightforward = classify_throws_straightforward(
-        windowed, data_dir=data_dir, map_name=map_name,
-    )
-    # Freeze the same first-per-util lineups the PiP shows (classify first so
-    # a straightforward throw can never displace a real lineup).
-    lined = [t for t in windowed
-             if not straightforward.get(str(t.get("throw_id", "")), True)]
-    unique = keep_first_per_util(lined)
-    specs = freeze_specs_for_throws(unique, straightforward, data_dir=data_dir)
-
-    def _compute(ranges: dict[int, tuple[int, int]]) -> list[tuple[int, float, str]]:
-        out: list[tuple[int, float, str]] = []
-        for spec in specs:
-            frame = _map_throw_tick_to_frame(
-                int(spec["anchor_tick"]), round_tick_ranges, ranges,
-            )
-            if frame is None:
-                _log(f"  [freeze] SKIP {spec['util_type']} t{spec['throw_tick']}: "
-                     f"anchor outside play windows")
-                continue
-            out.append((int(frame), float(spec["hold_seconds"]), str(spec["throw_id"])))
-        return out
-
-    def _recorded() -> list:
-        if not offset_path.is_file():
-            return []
-        try:
-            return json.loads(offset_path.read_text()).get("freeze_windows") or []
-        except Exception:
-            return []
-
-    def _matches(freezes: list[tuple], recorded: list) -> bool:
-        want = [[round(f), round(h, 3)] for f, h, *_ in sorted(freezes)]
-        have = [[round(float(w.get("frame", -1))), round(float(w.get("hold_seconds", -1)), 3)]
-                for w in recorded]
-        return have == want
-
-    freezes = _compute(round_frame_ranges)
-    if not freezes:
-        return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-    recorded = _recorded()
-    if _matches(freezes, recorded):
-        _log(f"  [freeze] {len(freezes)} holds already in video (resume) — skipping encode")
-        return _result(False, freezes, round_offsets, per_round_durations, round_frame_ranges)
-    if recorded:
-        # Video already has a DIFFERENT freeze set baked in — restore the
-        # pre-freeze source first, then recompute on the restored timeline
-        # (the in-memory ranges above were built on expanded offsets).
-        combined = video_path.parent.parent / "combined.mp4"
-        combined_sidecar = video_path.parent.parent / "combined.round_offsets.json"
-        if not combined.is_file():
-            _log("[ERROR] freeze specs changed but no combined.mp4 to restore "
-                 "the pre-freeze video from — refusing to double-freeze. "
-                 "Delete .overlay_work/video.mp4* and re-run.")
-            sys.exit(1)
-        _log("  [freeze] specs changed — restoring pre-freeze video from combined.mp4")
-        import shutil
-        shutil.copy2(str(combined), str(video_path))
-        if combined_sidecar.is_file():
-            shutil.copy2(str(combined_sidecar), str(offset_path))
-        _w, _h, _fps, _fc = _probe_video_info(video_path)
-        try:
-            _restored = json.loads(offset_path.read_text())
-            _restored_offsets = {int(k): float(v) for k, v in _restored.get("round_offsets", {}).items()}
-            _restored_durations = {
-                int(k): float(v)
-                for k, v in (_restored.get("per_round_durations") or {}).items()
-            }
-        except Exception:
-            _restored_offsets = {}
-            _restored_durations = {}
-        if not _restored_offsets:
-            _log("[ERROR] restored sidecar has no round_offsets")
-            sys.exit(1)
-        round_offsets = _restored_offsets
-        per_round_durations = _restored_durations
-        round_frame_ranges = _build_round_frame_ranges(
-            _restored_offsets, round_tick_ranges, fps, _fc,
-        )
-        freezes = _compute(round_frame_ranges)
-        if not freezes:
-            offset_path.write_text(json.dumps(
-                {**_restored, "freeze_windows": []}, indent=2))
-            return _result(False, [], round_offsets, per_round_durations, round_frame_ranges)
-
-    # Input recipe strips (CS2UtilArchive-style) baked onto each hold.
-    recipe_by_id = compose_freeze_recipe_pngs(
-        specs, video_path.parent, video_width=width, video_height=height,
-    )
-    triples = [(f, h, recipe_by_id.get(tid)) for f, h, tid in freezes]
-    apply_freezes_single_pass(video_path, triples, fps=fps, width=width, height=height)
-
-    # Persist expanded offsets + windows (caller reloads from this file).
-    try:
-        off_data = json.loads(offset_path.read_text()) if offset_path.is_file() else {}
-    except Exception:
-        off_data = {}
-    per_round_durations = {int(k): float(v) for k, v in (off_data.get("per_round_durations") or {}).items()}
-    base_offsets = {int(k): float(v) for k, v in (off_data.get("round_offsets") or {}).items()}
-    if not base_offsets:
-        _log("[ERROR] sidecar lost round_offsets during freeze pre-pass")
-        sys.exit(1)
-    new_offsets, new_durations, windows = expand_offsets_for_freezes(
-        base_offsets, per_round_durations, round_frame_ranges,
-        [(f, h) for f, h, _ in freezes], fps,
-    )
-    off_data["round_offsets"] = {str(k): v for k, v in new_offsets.items()}
-    off_data["per_round_durations"] = {str(k): v for k, v in new_durations.items()}
-    old_total = float(off_data.get("total_duration_seconds", 0) or 0)
-    off_data["total_duration_seconds"] = old_total + sum(w["hold_seconds"] for w in windows)
-    off_data["freeze_windows"] = [
-        {"frame": w["frame"], "hold_seconds": w["hold_seconds"], "round": w["round"]}
-        for w in windows
-    ]
-    offset_path.write_text(json.dumps(off_data, indent=2))
-    _log(f"  [freeze] sidecar updated: +{sum(w['hold_seconds'] for w in windows):.1f}s "
-         f"across {len(windows)} rounds")
-    # Stale derived artifacts predate the new timeline — drop them so the
-    # batch/single-pass paths re-encode instead of shipping desync.
-    stale = list(video_path.parent.glob(f"{OVERLAY_BATCH_PREFIX}*.mp4"))
-    stale.append(video_path.with_suffix(".overlay.mp4"))
-    dropped = 0
-    for path in stale:
-        if path.is_file():
-            path.unlink(missing_ok=True)
-            dropped += 1
-    if dropped:
-        _log(f"  [freeze] cleared {dropped} stale overlay artifacts")
-    return _result(True, freezes, round_offsets, per_round_durations, round_frame_ranges)
-
-
 _MAP_TOKENS = ("nuke", "dust2", "mirage", "inferno", "ancient", "anubis",
                "train", "cache", "overpass", "vertigo", "office")
 
@@ -1061,7 +839,6 @@ def run_overlay(
     work_dir: Path | None = None,
     allow_missing_util_cams: bool = False,
     keyboard: bool = True,
-    freeze: bool = False,
     include_straightforward: bool = True,
     overlay_style: str = "auto",
     overlay_anim: str = "instant",
@@ -1081,24 +858,18 @@ def run_overlay(
     one. ``overlay_anim="instant"`` (default) cuts pressed states on/off;
     ``decay``/``soft`` (or ``--overlay-anim``) add a short release tail.
 
-    ``freeze=False`` (default) skips the lineup freeze-frame pre-pass
-    entirely — no holds inserted, sidecar untouched. Pass ``freeze=True``
-    (or ``--freeze``) to hold each unique non-straightforward lineup's aim
-    frame in the main POV before the throw (freeze -> throw -> PiP).
-
     ``include_straightforward=True`` (default) treats every throw as a
     lineup — first-per-util selection PiPs each distinct lineup once.
     Pass ``include_straightforward=False`` (or ``--straightforward-filter``)
     to re-enable the straightforward-toss gate while it is fragile.
 
-    ``target_size=(w, h)`` folds the native-capture -> export upscale into this
-    encode instead of a separate full-video pass (``concat_rounds
-    --defer-scale``). The scale runs on the GPU (``scale_cuda`` lanczos, the
-    same filter ``concat_rounds._scale_vf_gpu`` uses) and is downloaded to
-    system memory before the CPU overlay filters. PiP/keyboard geometry is
-    computed against the TARGET canvas, so the composite is pixel-identical to
-    the old "scale first, then overlay at export size" chain. ``None`` (the
-    default) keeps the input resolution.
+    ``target_size=(w, h)`` is the delivery canvas the pipeline requests for
+    every long-form POV (2560x1440 from ``capture_res.delivery_size()``). The
+    resize — a stretch, aspect deliberately not preserved for a 4:3 master —
+    rides this encode instead of a separate full-video pass, and PiP/keyboard
+    geometry is computed against the TARGET canvas so the composite lands on
+    the delivery size in one encode. ``None`` keeps the input resolution, which
+    is what scripted/debug callers and the raw-only path want.
     """
     if not video_path.exists():
         _log(f"[ERROR] Video not found: {video_path}")
@@ -1230,80 +1001,45 @@ def run_overlay(
         )
         sys.exit(1)
 
-    # -- Step 0: Freeze pre-pass (non-straightforward lineups, --freeze only)
-    # Holds the lineup aim frame in the MAIN pov video before the throw, so
-    # the order is freeze -> throw -> PiP. Runs on .overlay_work/video.mp4
-    # and rewrites the sidecar offsets/durations EXPANDED for the inserted
-    # holds. Batch boundaries and the later voice mix need that expanded
-    # timeline; the compositor does NOT — it maps ticks against the PRISTINE
-    # timeline and then pushes the result past the holds (freeze_plan), so a
-    # PiP after a freeze never drifts. OFF by default (sidecar stays pristine).
-    freeze_plan = None
-    pristine_offsets: dict[int, float] = dict(round_offsets)
-    pristine_durations: dict[int, float] = dict(round_video_duration)
-    if freeze:
-        round_frame_ranges = _build_round_frame_ranges(
-            round_offsets, round_tick_ranges, fps, frame_count,
-        )
-        freeze_result = _apply_lineup_freezes(
-            video_path=video_path,
-            offset_path=offset_path,
-            demo_path=demo_path,
-            steam_id=steam_id,
-            round_offsets=round_offsets,
-            per_round_durations=round_video_duration,
-            round_tick_ranges=round_tick_ranges,
-            round_frame_ranges=round_frame_ranges,
-            fps=fps,
-            width=width,
-            height=height,
-        )
-        pristine_offsets = dict(freeze_result["round_offsets"])
-        pristine_durations = dict(freeze_result["per_round_durations"])
-        if freeze_result.get("freezes"):
-            freeze_plan = freeze_frame_plan(freeze_result["freezes"], fps)
-            _log(f"  [freeze] pristine timeline retained for compositor "
-                 f"({len(freeze_result['freezes'])} holds, "
-                 f"{freeze_plan['total_frames']} frames)")
-        # Re-probe + reload: the pre-pass may have inserted holds.
-        width, height, fps, frame_count = _probe_video_info(video_path)
-        if offset_path.is_file():
-            try:
-                with open(offset_path) as f:
-                    _off = json.load(f)
-                round_offsets = {int(k): v for k, v in _off.get("round_offsets", {}).items()}
-                video_total_seconds = float(_off.get("total_duration_seconds", 0))
-                for k, v in (_off.get("per_round_durations") or {}).items():
-                    round_video_duration[int(k)] = float(v)
-                round_frame_ranges = _build_round_frame_ranges(
-                    round_offsets, round_tick_ranges, fps, frame_count,
-                )
-            except Exception as e:
-                _log(f"[warn] sidecar reload after freeze pre-pass failed: {e}")
-    else:
-        round_frame_ranges = _build_round_frame_ranges(
-            round_offsets, round_tick_ranges, fps, frame_count,
-        )
+    # -- Step 0: round frame ranges ----------------------------------------
+    # No lineup holds are inserted: the aim-frame hold comes from the in-game
+    # CS2UtilArchive capture (mirv_fov pause), so the sidecar stays pristine
+    # and the compositor maps ticks straight onto it.
+    round_frame_ranges = _build_round_frame_ranges(
+        round_offsets, round_tick_ranges, fps, frame_count,
+    )
 
-    # -- Deferred upscale: composite on the EXPORT canvas -------------------
-    # concat_rounds --defer-scale leaves the mezzanine at capture resolution so
-    # this encode can do the upscale in the same pass (one full encode saved).
-    # Geometry must be computed against the canvas the frames end up on, not
-    # the input: that is what makes the composite identical to the old
-    # "scale first, then overlay at export size" chain.
+    # -- Delivery canvas ---------------------------------------------------
+    # The pipeline asks for 2560x1440 for every long-form POV, so a 4:3 master
+    # is stretched to fill 16:9 here rather than in a second pass over the
+    # video. Geometry must be computed against the canvas the frames end up
+    # on, not the input. ``None`` (debug callers, raw-only) keeps the input.
     canvas_w, canvas_h = (int(target_size[0]), int(target_size[1])) if target_size \
         else (width, height)
     needs_scale = (canvas_w, canvas_h) != (width, height)
     scale_head = ""
     base_label = "[0:v]"
     if needs_scale:
-        scale_head = (
-            f"[0:v]scale_cuda={canvas_w}:{canvas_h}:interp_algo=lanczos:"
-            f"format=nv12,hwdownload,format=nv12[__base]"
-        )
+        # Windows keeps the scale in VRAM (scale_cuda) and brings frames back
+        # for the CPU overlay filters. Linux/VAAPI has no scale_cuda, so the
+        # resize runs as a software lanczos scale and the encode's tail uploads
+        # to VAAPI (encode.hw_upload()). The aspect is NOT preserved: the
+        # delivery canvas is 16:9 regardless of what CS2 rendered.
+        from cs2archive import encode as _encode
+
+        if _encode.IS_WINDOWS:
+            scale_head = (
+                f"[0:v]scale_cuda={canvas_w}:{canvas_h}:interp_algo=lanczos:"
+                f"format=nv12,hwdownload,format=nv12[__base]"
+            )
+        else:
+            scale_head = (
+                f"[0:v]scale={canvas_w}:{canvas_h}:flags=lanczos,"
+                f"setsar=1[__base]"
+            )
         base_label = "[__base]"
-        _log(f"  [scale] {width}x{height} -> {canvas_w}x{canvas_h} folded into "
-             f"the overlay encode (GPU lanczos)")
+        _log(f"  [scale] {width}x{height} -> {canvas_w}x{canvas_h} (delivery "
+             f"canvas, aspect ignored) folded into the overlay encode (lanczos)")
 
     def _graph(fc: str) -> str:
         """Prepend the deferred-upscale head to a filter graph."""
@@ -1362,12 +1098,9 @@ def run_overlay(
         try:
             _kb_box["per_sig"] = _extract_keyboard_states(
                 demo_path, steam_id, frame_count, fps,
-                # PRISTINE timeline + freeze plan: the extractor walks the
-                # frozen video but reads ticks from the pre-freeze sidecar.
-                round_offsets=pristine_offsets or None,
+                round_offsets=round_offsets or None,
                 round_tick_ranges=round_tick_ranges or None,
-                round_video_duration=pristine_durations or None,
-                freeze_plan=freeze_plan,
+                round_video_duration=round_video_duration or None,
             )
         except BaseException as e:  # re-raised at join
             _kb_box["error"] = e
@@ -1444,13 +1177,10 @@ def run_overlay(
         flight_clips = _render_throw_flight_clips(
             demo_path, steam_id, fps, frame_count, work_dir,
             video_path=video_path,
-            # PRISTINE offsets + freeze plan: the clip window is computed on
-            # the pre-freeze timeline, then pushed past the holds.
-            round_offsets=pristine_offsets or None,
+            round_offsets=round_offsets or None,
             round_tick_ranges=round_tick_ranges or None,
             total_duration_seconds=video_total_seconds,
             util_cams_root=util_cams_root,
-            freeze_plan=freeze_plan,
             include_straightforward=include_straightforward,
         )
         n_clips = len(flight_clips) if flight_clips else 0
@@ -1882,9 +1612,6 @@ def main() -> None:
     parser.add_argument("--map", default=None,
                          help="Map name for --overlay-style auto (default: detect "
                               "from throws.parquet / demo filename).")
-    parser.add_argument("--freeze", action="store_true", default=False,
-                         help="Freeze each unique non-straightforward lineup's aim "
-                              "frame in the main POV before the throw (default: off).")
     parser.add_argument("--straightforward-filter", dest="straightforward_filter",
                          action="store_true", default=False,
                          help="Re-enable the straightforward-toss gate (only lineup "
@@ -1902,7 +1629,7 @@ def main() -> None:
     run_overlay(Path(args.video), Path(args.demo), args.steam_id, args.round, args.batches,
                 util_cams_root=args.util_cams_root, work_dir=args.work_dir,
                 allow_missing_util_cams=args.allow_missing_util_cams,
-                keyboard=args.keyboard, freeze=args.freeze,
+                keyboard=args.keyboard,
                 include_straightforward=(not args.straightforward_filter),
                 overlay_style=args.overlay_style, overlay_anim=args.overlay_anim,
                 map_name=args.map)

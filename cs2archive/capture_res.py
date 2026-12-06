@@ -1,28 +1,33 @@
 """Capture-resolution policy for POV / hook / intro renders.
 
-Policy (CR-17, 2026-10): **ignore the pro's own in-game resolution**. Capture at
-the highest resolution this machine can render *while keeping the POV's aspect
-ratio*, then let ``concat_rounds`` stretch that native frame to the 2560x1440
-upload target. No letterboxing or pillarboxing is ever introduced — the
-anamorphic stretch from the native aspect to 16:9 is the intended look.
+Policy (2026-12): **capture at the resolution the pro actually played at** —
+``player_accounts.json``'s ``resolution`` (prosettings), e.g. Jorko 1280x960
+4:3. It is fitted inside this desktop / the 2560x1440 export cap when the
+recorded resolution is bigger than the machine, but it is never raised.
 
-Rationale: a pro's prosettings resolution (e.g. TeSeS 1024x768 4:3) is a
-competitive choice that has nothing to do with capture fidelity. Upstream
-rendering at 1024x768 and then upscaling 2.5x made the delivered video soft;
-capturing at the machine maximum (1080p-tall, see ``max_height``) keeps the
-aspect-ratio framing (and therefore FOV/aim feel) while giving the encoder
-~2x the pixels.
+Why the pro's own res and not the machine maximum (the old CR-17 policy): the
+delivered frame is stretched to 2560x1440 regardless, so rendering a 4:3 POV at
+1920x1440 only produced 2.25x the pixels to resample them back down — while
+changing the HUD/crosshair pixel geometry away from what the player actually
+saw. The aspect ratio is still what drives the framing (and the stretched
+delivery), so a 4:3 pro is still rendered 4:3; only the pixel count follows
+their own setting.
 
-The height ceiling exists because CS2/HLAE cannot render a backbuffer taller
+The desktop ceiling still matters: CS2/HLAE cannot render a backbuffer taller
 than the desktop (``crosshair_code.effective_crosshair_height`` enforces the
-same bound for crosshair pixel conversion). Measured 2026-10 on this machine:
-requesting ``1920x1440`` on a 1920x1080 desktop produced a **1920x1080** clip —
-HLAE clamps the height to the desktop but keeps the requested width, so the
-aspect ratio silently changes to 16:9. Always request a height within the
-desktop, or the POV's aspect ratio is lost.
+same bound for crosshair pixel conversion). Measured 2026-10: requesting
+``1920x1440`` on a 1920x1080 desktop produced a **1920x1080** clip — the height
+is clamped but the requested width kept, silently changing the aspect ratio.
+``fit_within_machine`` scales the pair together instead.
+
+There is no capture-side stretch to be had: ``startmovie`` dumps the render
+backbuffer, so capture size == the resolution CS2 renders at, and the
+stretch (4:3 -> 16:9) is applied once in the delivery encode.
 """
 
 from __future__ import annotations
+
+import os
 
 # Fallback caps, used ONLY when the desktop cannot be measured. The real caps
 # are the desktop itself, clamped to the 2560x1440 export target: capturing the
@@ -35,6 +40,24 @@ CAPTURE_MAX_WIDTH = 1920
 # Upload/export target (concat_rounds FINAL). Capture never exceeds it.
 EXPORT_MAX_HEIGHT = 1440
 EXPORT_MAX_WIDTH = 2560
+
+# THE delivery canvas. Every long-form POV ships at exactly this size, whatever
+# CS2 rendered: a 4:3 pro's 1280x960 master is stretched to fill 16:9 once, in
+# the overlay's own encode (no second pass). Capture is deliberately NOT this
+# size — see capture_size_for_player.
+DELIVERY_SIZE: tuple[int, int] = (EXPORT_MAX_WIDTH, EXPORT_MAX_HEIGHT)
+
+
+def delivery_size() -> tuple[int, int]:
+    """Canvas every POV is delivered on: 2560x1440, aspect ignored.
+
+    Separate from the capture size on purpose. Capture follows the pro's own
+    prosettings resolution (``capture_size_for_player``) and is only scaled down
+    to fit this machine; the delivered frame is stretched to this canvas
+    regardless, so rendering a 4:3 POV at 1920x1440 only produced 2.25x the
+    pixels to resample them back down.
+    """
+    return DELIVERY_SIZE
 
 # Fallback when the POV has no aspect ratio on record.
 DEFAULT_ASPECT = "16:9"
@@ -49,29 +72,80 @@ _ASPECTS: dict[str, float] = {
 }
 
 
+def _posix_desktop_size() -> tuple[int, int] | None:
+    """Best-effort POSIX desktop size: explicit env vars, then X11 tools.
+
+    An explicit override wins (useful for headless/SSH rendering where no X
+    display is reachable). ``xrandr``/``xdpyinfo`` are consulted only when
+    present; absence of a display is normal on Linux and simply falls back to
+    the conservative caps below. Windows never calls this.
+    """
+    # Settings loaded from .env are only exported to os.environ once; make sure
+    # that has happened before reading the override.
+    from cs2archive.config import apply_runtime_env
+    apply_runtime_env()
+
+    try:
+        w = int(os.environ.get("CS2ARCHIVE_DESKTOP_WIDTH", ""))
+        h = int(os.environ.get("CS2ARCHIVE_DESKTOP_HEIGHT", ""))
+        if w >= 800 and h >= 600:
+            return w, h
+    except (TypeError, ValueError):
+        pass
+
+    import re
+    import shutil
+    import subprocess
+
+    for cmd in (["xrandr", "--current"], ["xdpyinfo"]):
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        try:
+            out = subprocess.run([exe, *cmd[1:]], capture_output=True,
+                                 text=True, timeout=5).stdout
+        except Exception:
+            continue
+        m = re.search(r"\b(\d{3,5})\s*x\s*(\d{3,5})\b", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
 def desktop_height() -> int:
     """Desktop height in physical pixels (HLAE's backbuffer ceiling)."""
-    try:
-        import ctypes
+    if os.name == "nt":
+        try:
+            import ctypes
 
-        h = int(ctypes.windll.user32.GetSystemMetrics(1))  # SM_CYSCREEN
-        if h >= 600:
-            return h
-    except Exception:
-        pass
+            h = int(ctypes.windll.user32.GetSystemMetrics(1))  # SM_CYSCREEN
+            if h >= 600:
+                return h
+        except Exception:
+            pass
+    else:
+        # No GetSystemMetrics on Linux: use an env override or X11 probe.
+        size = _posix_desktop_size()
+        if size and size[1] >= 600:
+            return size[1]
     return CAPTURE_MAX_HEIGHT
 
 
 def desktop_width() -> int:
     """Desktop width in physical pixels (bound on the derived capture width)."""
-    try:
-        import ctypes
+    if os.name == "nt":
+        try:
+            import ctypes
 
-        w = int(ctypes.windll.user32.GetSystemMetrics(0))  # SM_CXSCREEN
-        if w >= 800:
-            return w
-    except Exception:
-        pass
+            w = int(ctypes.windll.user32.GetSystemMetrics(0))  # SM_CXSCREEN
+            if w >= 800:
+                return w
+        except Exception:
+            pass
+    else:
+        size = _posix_desktop_size()
+        if size and size[0] >= 800:
+            return size[0]
     return CAPTURE_MAX_WIDTH
 
 
@@ -156,14 +230,70 @@ def capture_size_for_steam_id(steam_id: str) -> tuple[int, int] | None:
     return capture_size_for_player(acct)
 
 
+def _recorded_resolution(account: dict) -> tuple[int, int] | None:
+    """The pro's own in-game resolution from a player_accounts record.
+
+    ``resolution`` ("1280x960") is the prosettings value; ``capture_width`` /
+    ``capture_height`` are its parsed twin and cover older records.
+    """
+    text = str(account.get("resolution") or "").strip().lower()
+    if "x" in text:
+        a, _, b = text.partition("x")
+        try:
+            w, h = int(a), int(b)
+        except ValueError:
+            w = h = 0
+        if w >= 640 and h >= 480:
+            return w, h
+    try:
+        w = int(account.get("capture_width") or 0)
+        h = int(account.get("capture_height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if w >= 640 and h >= 480:
+        return w, h
+    return None
+
+
+def fit_within_machine(w: int, h: int) -> tuple[int, int]:
+    """Scale ``w x h`` down (never up) to fit this desktop and the export cap.
+
+    A resolution larger than the desktop is unusable: the engine clamps the
+    height but keeps the width, silently changing the aspect ratio. Scaling the
+    pair together keeps the framing; even dimensions keep HUD/crosshair
+    layouts on whole pixels.
+    """
+    w, h = int(w), int(h)
+    limit_w = max(640, min(desktop_width(), EXPORT_MAX_WIDTH))
+    limit_h = max(480, min(desktop_height(), EXPORT_MAX_HEIGHT))
+    scale = min(1.0, limit_w / w, limit_h / h)
+    if scale < 1.0:
+        w, h = int(round(w * scale)), int(round(h * scale))
+    w -= w % 2
+    h -= h % 2
+    return w, h
+
+
 def capture_size_for_player(account: dict | None) -> tuple[int, int] | None:
     """Capture WxH for a player_accounts.json record, or None if unknown.
 
-    Uses only the record's *aspect ratio* — its ``capture_width``/``capture_height``
-    (the pro's own resolution) is deliberately ignored.
+    **The pro's own resolution is the capture size** (2026-12). Rendering above
+    it fabricated pixels the player never had: the delivered video is stretched
+    to 2560x1440 anyway, so a 1280x960 POV is a 2x upscale either way —
+    capturing at 1920x1440 only meant rendering (and writing TGAs for) 2.25x the
+    pixels to resample them straight back down. Capturing the pro's exact res
+    also keeps the HUD/crosshair pixel geometry they actually played with.
+
+    The frame is fitted inside the desktop and the export cap (downscale only,
+    aspect preserved) when the recorded resolution is larger than this machine.
+    Falls back to the aspect-correct machine maximum for records with no usable
+    resolution.
     """
     if not account:
         return None
+    exact = _recorded_resolution(account)
+    if exact:
+        return fit_within_machine(*exact)
     aspect = str(account.get("aspect_ratio") or "")
     if not parse_aspect(aspect):
         aspect = str(account.get("resolution") or "")

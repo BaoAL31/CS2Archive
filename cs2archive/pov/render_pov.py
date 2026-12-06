@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import re
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -16,7 +17,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 from cs2archive.cs2_minimizer import CS2Park
 from cs2archive.config import settings, apply_runtime_env
-from cs2archive.csdm_segments import sequence, tick_range_config
+from cs2archive.csdm_segments import linux_video, sequence, tick_range_config
 from cs2archive.render.hook_aware import (
     kill_stale_processes as _kill_stale_processes,
     prepare_steam_hlae as _prepare_steam_hlae,
@@ -95,6 +96,15 @@ def _ensure_demo(demo_path_str: str, hf_root: str = "",
     return str(path.resolve())
 
 
+if os.name == "nt":
+    _VIDEO_CODEC = "h264_nvenc"
+    _VIDEO_OUTPUT = "-cq 10 -preset p5 -maxrate 200M -bufsize 400M -profile:v high -pix_fmt yuv420p -level 5.1"
+    _RECORDING_SYSTEM = "HLAE"
+else:
+    # Linux CSDM drives native CS2 with startmovie + FFmpeg; HLAE is Windows-only.
+    _VIDEO_CODEC, _VIDEO_OUTPUT = linux_video()
+    _RECORDING_SYSTEM = "CS"
+
 BASE_FLAGS = [
     "--mode", "player",
     "--perspective", "player",
@@ -111,10 +121,11 @@ BASE_FLAGS = [
     # per_round_ticks (required for a synced overlay). The batch file is no
     # longer produced by CSDM; concat consumes the round-* files directly.
     "--ffmpeg-executable-path", FFMPEG_PATH,
-    "--ffmpeg-video-codec", "h264_nvenc",
+    "--ffmpeg-video-codec", _VIDEO_CODEC,
+    "--ffmpeg-video-container", "mp4",
     "--ffmpeg-crf", "10",
-    "--ffmpeg-output-parameters=-cq 10 -preset p5 -maxrate 200M -bufsize 400M -profile:v high -pix_fmt yuv420p -level 5.1",
-    "--recording-system", "HLAE",
+    f"--ffmpeg-output-parameters={_VIDEO_OUTPUT}",
+    "--recording-system", _RECORDING_SYSTEM,
     "--close-game-after-recording",
 ]
 
@@ -249,6 +260,26 @@ def _rename_sequence_files(output_dir: Path, global_rounds: list[int],
         (p for p in output_dir.glob("sequence-*-tick-*-to-*.mp4")),
         key=lambda p: int(_SEQ_RENDER_RE.match(p.name).group(1)),
     )
+    if not seqs:
+        # Linux CSDM drops each sequence into a video-id subfolder:
+        # <uuid>/sequence-1-tick-A-to-B.mp4. Hoist those into the render root
+        # so the same round-naming/tick-matching path works on both platforms.
+        nested = sorted(
+            (p for p in output_dir.rglob("sequence-*-tick-*-to-*.mp4")
+             if p.parent != output_dir),
+            key=_seq_num,
+        )
+        for src in nested:
+            dst = output_dir / src.name
+            if not dst.exists():
+                try:
+                    shutil.copy2(str(src), str(dst))
+                except OSError:
+                    pass
+        seqs = sorted(
+            (p for p in output_dir.glob("sequence-*-tick-*-to-*.mp4")),
+            key=lambda p: int(_SEQ_RENDER_RE.match(p.name).group(1)),
+        )
     if seqs:
         if len(seqs) == len(global_rounds):
             for i, p in enumerate(seqs):
@@ -411,7 +442,8 @@ def hud_sequence_cfg(hud_lines: list[str], player_cvars: list[str] | None = None
 
 
 def _sequence_cfg(player_cvars: list[str] | None = None,
-                  rename_map: dict[str, str] | None = None) -> str:
+                  rename_map: dict[str, str] | None = None,
+                  voice_hud: bool = False) -> str:
     """POV base cfg + inlined player crosshair/viewmodel (last wins).
 
     CSDM runs the sequence ``cfg`` string as console commands. Nested
@@ -440,6 +472,20 @@ def _sequence_cfg(player_cvars: list[str] | None = None,
         ln for ln in base.splitlines()
         if ln and not any(ln.startswith(p) for p in skip)
     ]
+    if voice_hud:
+        # hidehud 128 is HIDEHUD_DEMO: it hides the CSGOHudDemoController
+        # subtree, and Swift's speaker rows are mounted INSIDE that panel —
+        # with the bit set the HUD captures without a single speaker row.
+        # Chat stays hidden via the rest of CHAT_HIDE_CFG
+        # (screenmessage_show 0 / cl_showtextmsg 0 /
+        # cl_screenmessage_notifytime 0), which are separate subsystems.
+        lines = [ln for ln in lines
+                 if ln.strip() not in ("hidehud 128", "mirv_cvar_hack hidehud 128")]
+        # DemoControllerHidden: the native demo UI (seek bar, settings, the
+        # interactive Swift DEMO VOICE dock + its toggle) is CSS-gated on the
+        # controller state, while Swift's speaking rows are not — so this one
+        # cvar is what makes a render show ONLY the speaker rows.
+        lines.append("demo_ui_mode 0")
     for cv in player_cvars or []:
         cv = (cv or "").strip()
         if cv:
@@ -452,23 +498,109 @@ def _sequence_cfg(player_cvars: list[str] | None = None,
 
 
 def _pov_ffmpeg_settings() -> dict:
+    """CSDM ffmpeg settings for the trimmed-round config file.
+
+    Same codec + output parameters as ``BASE_FLAGS``: a config-file render must
+    not fall back to the Windows NVENC flags on a VAAPI host (``-cq``/``-profile:v``
+    are not encoder options there). ``constantRateFactor`` is carried for schema
+    parity only — CSDM does not emit ``-crf`` from it; ``outputParameters`` is the
+    whole rate control.
+    """
     return {
         "constantRateFactor": 10,
         "videoContainer": "mp4",
-        "videoCodec": "h264_nvenc",
+        "videoCodec": _VIDEO_CODEC,
         "audioCodec": "aac",
         "audioBitrate": 256,
         "inputParameters": "",
         # p5 not p7: mezzanine never ships (final overlay export re-encodes at
         # p7 CQ15). Preset sets NVENC speed, CQ sets quality — p5 is faster
         # for identical input frames at this bitrate.
-        "outputParameters": (
-            "-cq 10 -preset p5 -maxrate 200M -bufsize 400M "
-            "-profile:v high -pix_fmt yuv420p -level 5.1"
-        ),
+        "outputParameters": _VIDEO_OUTPUT,
         "customLocationEnabled": True,
         "customExecutableLocation": FFMPEG_PATH,
     }
+
+
+@contextmanager
+def _streamed_capture(output_dir: Path, cfg_path: Path | None, args):
+    """Encode CS2's frames while the capture runs instead of after it.
+
+    Two backends, same contract (``start()`` before CSDM, ``stop()`` after):
+
+    ``framecap`` (default on Linux) takes the frame CS2 just rendered, in the
+    game process, and pipes it into ffmpeg — HLAE ``mirv_streams``' behaviour.
+    startmovie still runs because it delimits sequences and writes the audio
+    WAV, but its TGA frame writes are redirected to /dev/null by an LD_PRELOAD
+    shim, so nothing lands on a disk at all. ``CS2ARCHIVE_NO_FRAMECAP=1`` falls
+    back to the older TGA drainer.
+
+    The TGA drainer reads startmovie's uncompressed frames out of tmpfs and
+    deletes each one as ffmpeg takes it; it needs the staging space because
+    CSDM otherwise keeps every TGA until batch end (40 fps capture to tmpfs is
+    fine for one round, but it would overflow 32 GB for a whole match).
+    """
+    cap = None
+    restore_env: dict[str, str | None] = {}
+    # --config-file renders already know their windows; CLI --event rounds
+    # gets them from the .cs2archive-sequences.json CSDM publishes.
+    sequences = None
+    if cfg_path is not None:
+        sequences = json.loads(cfg_path.read_text(encoding="utf-8"))["sequences"]
+
+    from cs2archive.render import framecap
+
+    # The shim is preloaded into every launch by the render launcher and goes
+    # inert only when no config exists. A config left by a killed framecap run
+    # would send this launch's TGAs to /dev/null while the drainer waits forever,
+    # so it is cleared for any render that is not itself using framecap.
+    if not framecap.enabled():
+        stale = framecap.clear_stale_conf(GAME_CFG.parent)
+        if stale:
+            print(f"  [capture] removed stale frame-capture config "
+                  f"({', '.join(p.name for p in stale)}) — a previous run was "
+                  f"killed after arming it", flush=True)
+
+    if framecap.enabled():
+        cap = framecap.FrameCapture(
+            output_dir,
+            sequences,
+            fps=args.framerate,
+            width=args.width,
+            height=args.height,
+            csgo=GAME_CFG.parent,
+            capture_root=GAME_CFG.parent / "csdm" / "movie",
+        )
+        # CSDM spawns the game with {...process.env}, so the layer/fifo/shim
+        # wiring rides the environment of this render process.
+        for key, value in cap.env(GAME_CFG.parent).items():
+            restore_env[key] = os.environ.get(key)
+            os.environ[key] = value
+    elif os.name != "nt" and not os.environ.get("CS2ARCHIVE_NO_STREAM_ENCODE"):
+        from cs2archive.render.stream_encoder import StreamCapture
+
+        cap = StreamCapture(
+            output_dir,
+            sequences,
+            fps=args.framerate,
+            width=args.width,
+            height=args.height,
+            capture_root=GAME_CFG.parent / "csdm" / "movie",
+        )
+    if cap is not None:
+        cap.start()
+    try:
+        yield
+    finally:
+        try:
+            if cap is not None:
+                cap.stop()
+        finally:
+            for key, value in restore_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _render_trimmed_windows(
@@ -480,7 +612,8 @@ def _render_trimmed_windows(
 ) -> None:
     """Record trimmed round tick windows via CSDM --config-file (not --event rounds)."""
     cfg_text = _sequence_cfg(getattr(args, "player_cvars", None),
-                             getattr(args, "rename_map", None))
+                             getattr(args, "rename_map", None),
+                             voice_hud=getattr(args, "voice_indicators", "off") == "swift")
     sequences = []
     global_rounds = []
     overrides: dict[int, tuple[int, int]] = {}
@@ -501,7 +634,8 @@ def _render_trimmed_windows(
     cfg_path = output_dir / "_trimmed_rounds.json"
     cfg_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     cmd = [CSDM, "video", "--config-file", str(cfg_path)]
-    with _voice_hud_session(demo_path, output_dir, steam_id, args):
+    with _voice_hud_session(demo_path, output_dir, steam_id, args), \
+            _streamed_capture(output_dir, cfg_path, args):
         run_csdm(cmd, f"trimmed rounds {global_rounds[0]}-{global_rounds[-1]}",
                  expected=None,
                  hook_timeout=args.hook_timeout,
@@ -563,6 +697,8 @@ def _voice_hud_session(demo_path: str, output_dir: Path, steam_id: str, args):
     from cs2archive.overlay.swift_demoui import prepare, mounted_hud
     rename = json.loads(args.rename) if getattr(args, "rename", "") else {}
     names = _merge_voice_names(rename, _demo_player_names(demo_path))
+    # native=True: the in-game HUD restyle — the shipped look the user
+    # asked for (pipeline --voice-indicators help documents "native HUD").
     menu, session = prepare(Path(demo_path), steam_id, output_dir, names, native=True)
     return mounted_hud(GAME_CFG.parent, menu, session)
 
@@ -573,7 +709,9 @@ def _render_event_rounds_cli(demo_part: str, output_dir: Path, steam_id: str,
     """One CLI --event rounds attempt. Raises SystemExit via run_csdm on failure."""
     seq_cfg = output_dir / "pov_sequence.cfg"
     seq_cfg.write_text(_sequence_cfg(getattr(args, "player_cvars", None),
-                                       getattr(args, "rename_map", None)), encoding="utf-8")
+                                       getattr(args, "rename_map", None),
+                                       voice_hud=getattr(args, "voice_indicators", "off") == "swift"),
+                       encoding="utf-8")
     cmd = [
         CSDM, "video", str(Path(demo_part).resolve()),
         "--steamids", steam_id,
@@ -595,7 +733,8 @@ def _render_event_rounds_cli(demo_part: str, output_dir: Path, steam_id: str,
         "--ffmpeg-audio-bitrate", "256",
     ]
     # csdm writes per-round sequence files; caller renames them below.
-    with _voice_hud_session(demo_part, output_dir, steam_id, args):
+    with _voice_hud_session(demo_part, output_dir, steam_id, args), \
+            _streamed_capture(output_dir, None, args):
         run_csdm(cmd, f"rounds {missing_global[0]}-{missing_global[-1]}",
                  expected=None,
                  hook_timeout=args.hook_timeout,
@@ -686,14 +825,20 @@ def run_csdm(cmd: list[str], label: str, expected: Path | None = None,
     to hook_retries times. Otherwise (or when hook_timeout is 0) the command
     blocks synchronously as before.
     """
-    if hook_timeout > 0 and hook_retries > 0 and output_dir is not None:
+    if (os.name == "nt" and hook_timeout > 0 and hook_retries > 0
+            and output_dir is not None):
         return _run_csdm_hook_aware(cmd, label, expected,
                                     output_dir, hook_timeout, hook_retries)
+
+    # Linux CSDM startmovie renders don't have an HLAE hook to detect. Let the
+    # command run to completion instead of killing it after a Windows-era
+    # 150s "hook" window; native CS encoding can take several minutes.
 
     _prepare_steam_hlae()
     print(f"  [{label}]...", end=" ", flush=True)
     t0 = time.time()
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
+    with _mute_sink_during_render():
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
     err = (result.stderr or "") + (result.stdout or "")
 
     if "unknown demo source" in err.lower() and "--source" not in cmd:
@@ -720,10 +865,27 @@ def _finish_csdm(cmd: list[str], label: str, expected: Path | None,
         print("FAILED - HLAE produced no video (check absolute --output; see AGENTS.md).")
         sys.exit(1)
 
+    out_dir: Path | None = None
+    for i, a in enumerate(cmd):
+        if a == "--output" and i + 1 < len(cmd):
+            out_dir = Path(cmd[i + 1])
+            break
+
     if returncode != 0:
-        print(f"FAILED ({elapsed:.0f}s, exit {returncode})")
-        print(err[-500:])
-        sys.exit(1)
+        # Native Linux CSDM sometimes exits non-zero after reporting a game
+        # error even though its FFmpeg conversion produced the sequence. Only
+        # treat that as success when a real MP4 exists.
+        produced = (
+            [p for p in out_dir.rglob("*")
+             if p.suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"}
+             and p.name != "combined.mp4"]
+            if os.name != "nt" and out_dir is not None else []
+        )
+        if not produced:
+            print(f"FAILED ({elapsed:.0f}s, exit {returncode})")
+            print(err[-500:])
+            sys.exit(1)
+        print(f"  [WARN] CSDM exited {returncode} but produced video; continuing on Linux")
 
     if expected is not None and expected.exists():
         mb = expected.stat().st_size / 1024 / 1024
@@ -733,15 +895,13 @@ def _finish_csdm(cmd: list[str], label: str, expected: Path | None,
         print(f"OK ({elapsed:.0f}s, {mb:.0f} MB)")
         return expected
 
-    for i, a in enumerate(cmd):
-        if a == "--output" and i + 1 < len(cmd):
-            out_dir = Path(cmd[i + 1])
-            break
-    else:
+    if out_dir is None:
         print("FAILED (no output dir in cmd)")
         sys.exit(1)
 
-    mp4s = [p for p in out_dir.rglob("*.mp4") if p.name != "combined.mp4"]
+    mp4s = [p for p in out_dir.rglob("*")
+            if p.suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"}
+            and p.name != "combined.mp4"]
     if mp4s:
         vid = max(mp4s, key=lambda p: p.stat().st_mtime)
         if expected is not None and vid != expected:
@@ -980,6 +1140,13 @@ def _write_render_autoexec(cvars: list[str], rename_map: dict[str, str] | None =
     lines += cvars
     lines.extend(rename_cfg_lines(rename_map))
 
+    # Escape hatch for one-off render probes: extra console lines appended to
+    # the launch cfg. Never set in production; used to test game-side cvars
+    # (e.g. r_aspectratio) without editing the pipeline.
+    extra_cvars = os.environ.get("CS2ARCHIVE_RENDER_EXTRA_CVARS", "").strip()
+    if extra_cvars:
+        lines.extend(ln for ln in extra_cvars.splitlines() if ln.strip())
+
     # Spec lock (mirv_script_spec_lock_name): re-issues spec_player for the
     # POV player EVERY frame, so the camera stays on their deathcam after
     # they die instead of the auto-director cutting to a teammate's clutch.
@@ -1088,6 +1255,9 @@ def _swap_autoexec(src: Path) -> None:
 
 
 def _check_nvenc() -> None:
+    if os.name != "nt":
+        print("  [OK] NVENC check skipped (Linux uses libx264)")
+        return
     import subprocess, time
     cmd = [FFMPEG_PATH, "-y", "-f", "lavfi", "-i", "color=c=red:s=2560x1440:d=1",
            "-c:v", "h264_nvenc", "-rc", "vbr_hq", "-b:v", "0", "-cq", "15",
@@ -1103,6 +1273,88 @@ def _check_nvenc() -> None:
             print(f"[FATAL] NVENC test failed: {r.stderr[-300:]}")
         sys.exit(1)
     print("  [OK] NVENC encoder verified")
+
+
+def _cs2_sink_inputs() -> list[tuple[str, bool]]:
+    """(index, muted) for PipeWire/Pulse sink inputs belonging to CS2."""
+    try:
+        out = subprocess.run(["pactl", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    found: list[tuple[str, bool]] = []
+    index: str | None = None
+    lines: list[str] = []
+    muted = False
+
+    def flush():
+        if index is None:
+            return
+        blob = "\n".join(lines).lower()
+        if "cs2" in blob or "counter-strike" in blob:
+            found.append((index, muted))
+
+    for line in out.splitlines() + [""]:
+        if line.startswith("Sink Input #"):
+            flush()
+            index = line.split("#", 1)[1].strip()
+            lines = []
+            muted = False
+        elif index is not None and line.strip().startswith("Mute:"):
+            muted = line.split(":", 1)[1].strip().lower() == "yes"
+        elif index is not None:
+            lines.append(line)
+    return found
+
+
+@contextmanager
+def _mute_sink_during_render():
+    """Mute only CS2's audio stream while CSDM renders; restore afterwards.
+
+    CS2 starts after the render command launches, so poll briefly and mute each
+    matching sink-input as it appears instead of muting the whole speaker sink.
+    Does not touch other apps (Firefox/Discord/Steam UI). Recorded startmovie
+    WAV is unaffected — this only mutes the live PipeWire playback path.
+    """
+    if os.name == "nt":
+        yield
+        return
+    stop = threading.Event()
+    original: dict[str, bool] = {}
+    announced: set[str] = set()
+
+    def watcher():
+        while not stop.wait(0.2):
+            for index, muted in _cs2_sink_inputs():
+                original.setdefault(index, muted)
+                if muted:
+                    continue
+                r = subprocess.run(
+                    ["pactl", "set-sink-input-mute", index, "1"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                # Also slam volume to 0 in case mute is ignored by a clientside mixer.
+                subprocess.run(
+                    ["pactl", "set-sink-input-volume", index, "0"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if index not in announced:
+                    announced.add(index)
+                    ok = "ok" if r.returncode == 0 else f"fail:{r.stderr.strip()}"
+                    print(f"  [audio] muted CS2 sink-input #{index} ({ok})", flush=True)
+
+    thread = threading.Thread(target=watcher, name="cs2-audio-mute", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        for index, was_muted in original.items():
+            subprocess.run(
+                ["pactl", "set-sink-input-mute", index, "1" if was_muted else "0"],
+                capture_output=True, text=True, timeout=5,
+            )
 
 
 def main() -> None:
@@ -1139,7 +1391,7 @@ def main() -> None:
                     help="Comma-separated list of specific rounds to render, e.g. '1,3,5' or '2-4,7'. If omitted, all rounds are rendered.")
     parser.add_argument("--voice-indicators", choices=("swift", "off"), default="off",
                         help="Mount Swift DemoUI Pro speaker HUD during capture "
-                             "(native in-game rows).")
+                             "(Swift's own speaker-row format).")
 
     parser.add_argument("--no-minimize-cs2", action="store_true",
                         help="Disable auto-minimize CS2 when it launches (default: enabled)")
@@ -1184,13 +1436,11 @@ def main() -> None:
                              "specifically problematic demos.")
     args = parser.parse_args()
 
-    # Capture resolution: ignore the pro's own in-game resolution (CR-17).
-    # Render at the tallest resolution this machine supports AT THE POV'S
-    # ASPECT RATIO; concat_rounds then stretches that native frame to the 16:9
-    # export target (no letterboxing, ever). The aspect MUST be known: this used
-    # to fall back to the 16:9 machine max, which silently rendered a 4:3 player
-    # (dem0n, 2026-11-07) into a 16:9 frame — wrong FOV, wrong framing, hours
-    # wasted. Unknown aspect is now a hard fail.
+    # Capture resolution: the pro's OWN prosettings resolution (2026-12),
+    # scaled down only to fit this desktop / the export cap. Their aspect ratio
+    # still drives the framing. The aspect MUST be known: falling back to 16:9
+    # silently rendered a 4:3 player (dem0n, 2026-11-07) into a 16:9 frame —
+    # wrong FOV, wrong framing, hours wasted. Unknown aspect is a hard fail.
     from cs2archive.capture_res import capture_size_for_aspect, capture_size_for_player
 
     _acct = None
@@ -1236,39 +1486,44 @@ def main() -> None:
 
     demo_path = _ensure_demo(args.demo, args.hf_root, args.hf_repo, args.match_slug, args.match_id)
 
-    from cs2archive.pov.render_version_check import (
-        RenderVersionError,
-        assert_render_versions,
-        ensure_hlae_for_cs2,
-    )
-
-    # HLAE adapts to the running CS2: pick the right installed HLAE and repoint
-    # CSDM before the version gate reads it (Steam updates AND rollbacks both
-    # used to invalidate the one hard-coded path).
-    if ensure_hlae_for_cs2() is None:
-        print("[PIPELINE_ERROR] {\"error\": true, \"step\": 2, \"step_name\": \"render\", "
-              "\"code\": \"RENDER_NO_HLAE_INSTALLED\", \"message\": \"No HLAE found under "
-              "~/.csdm/hlae-versions — install one from "
-              "https://github.com/advancedfx/advancedfx/releases\"}")
-        sys.exit(1)
-    try:
-        vers = assert_render_versions(demo_path)
-        print(
-            f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
-            f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+    if os.name == "nt":
+        from cs2archive.pov.render_version_check import (
+            RenderVersionError,
+            assert_render_versions,
+            ensure_hlae_for_cs2,
         )
-        if vers.get("hlae_path"):
-            print(f"  [OK] HLAE path: {vers['hlae_path']}")
-    except RenderVersionError as e:
-        payload = json.dumps({
-            "error": True,
-            "step": 2,
-            "step_name": "render",
-            "code": e.code,
-            "message": e.message,
-        })
-        print(f"[PIPELINE_ERROR] {payload}")
-        sys.exit(1)
+
+        # HLAE adapts to the running CS2: pick the right installed HLAE and repoint
+        # CSDM before the version gate reads it (Steam updates AND rollbacks both
+        # used to invalidate the one hard-coded path).
+        if ensure_hlae_for_cs2() is None:
+            print("[PIPELINE_ERROR] {\"error\": true, \"step\": 2, \"step_name\": \"render\", "
+                  "\"code\": \"RENDER_NO_HLAE_INSTALLED\", \"message\": \"No HLAE found under "
+                  "~/.csdm/hlae-versions — install one from "
+                  "https://github.com/advancedfx/advancedfx/releases\"}")
+            sys.exit(1)
+        try:
+            vers = assert_render_versions(demo_path)
+            print(
+                f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
+                f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+            )
+            if vers.get("hlae_path"):
+                print(f"  [OK] HLAE path: {vers['hlae_path']}")
+        except RenderVersionError as e:
+            payload = json.dumps({
+                "error": True,
+                "step": 2,
+                "step_name": "render",
+                "code": e.code,
+                "message": e.message,
+            })
+            print(f"[PIPELINE_ERROR] {payload}")
+            sys.exit(1)
+    else:
+        # Linux uses CSDM's native CS2 startmovie + FFmpeg path. HLAE/PE version
+        # gates are Windows-only and would hard-fail with a false mismatch.
+        print("  [OK] render mode: Linux CS + libx264 (HLAE/PE gates skipped)")
     parts = find_demo_parts(demo_path)
     print(f"Found {len(parts)} demo part(s):")
     for p in parts:
@@ -1352,7 +1607,35 @@ def main() -> None:
     total_rounds = sum(get_round_count(p) for p in parts)
     print(f"  {args.batches} batch(es) across {total_rounds} round(s)")
     print(f"  Resolution: {args.width}x{args.height} "
-          f"(aspect-correct machine max; pro's own resolution ignored)")
+          f"(capture size; the delivery canvas is always 2560x1440)")
+    # Linux capture staging: TGA to tmpfs sustains ~40fps (vs 8-13fps on
+    # either SSD), but 32GB cannot hold a whole match. The streaming encoder
+    # deletes each frame as it is encoded, so only a small buffer needs RAM;
+    # without it (or on Windows) the full-job TGA estimate still applies.
+    streaming = (os.name != "nt"
+                 and not os.environ.get("CS2ARCHIVE_NO_STREAM_ENCODE"))
+    from cs2archive.render.capture_tmpfs import ensure_capture_tmpfs, tga_burst_bytes
+    analysis = _load_analysis(output_dir, parts[0])
+    tickrate = int(analysis.get("tickrate") or 64)
+    # --rounds selects a subset; only the rendered rounds count toward the
+    # staging budget (rendering round 3 alone is ~3GB of JPEGs, all 24 are
+    # ~70GB — different staging targets).
+    wanted: set[int] | None = None
+    if getattr(args, "rounds", ""):
+        wanted = set()
+        for part in str(args.rounds).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            lo, _, hi = part.partition("-")
+            wanted.update(range(int(lo), int(hi or lo) + 1))
+    total_rounds_s = sum(
+        ((r.get("endTick", 0) - r.get("freezetimeEndTick", 0)) / tickrate
+         for i, r in enumerate(analysis.get("rounds", []), start=1)
+         if wanted is None or i in wanted), start=0.0)
+    burst = (4_000_000_000 if streaming else
+             tga_burst_bytes(total_rounds_s, args.width, args.height, args.framerate))
+    ensure_capture_tmpfs(GAME_CFG.parent, burst)
 
     if args.batches < 1:
         print("[ERROR] --batches must be >= 1")
