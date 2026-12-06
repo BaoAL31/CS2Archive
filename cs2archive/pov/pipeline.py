@@ -428,15 +428,23 @@ def _harden_stdio() -> None:
 
 
 def _overlay_inputs_hash(render_dir: Path) -> str:
-    """Hash the inputs that decide where input-overlay frames land.
+    """Hash the inputs that decide where — and at what size — overlay frames land.
 
     combined.mp4's size plus the full sidecar contents: the sidecar carries the
     per-round tick spans and durations the compositor maps with, so ANY edit to
     it must invalidate a previously composited overlay.
+
+    The delivery canvas is part of it too: the composite is baked at that size,
+    so moving to a new one must re-composite. Without it a 4:3 overlay survived
+    the switch to the fixed 2560x1440 canvas and shipped unstretched
+    (2026-12-06: the pipeline reported "overlay video already exists").
     """
     import hashlib
 
+    from cs2archive.capture_res import delivery_size
+
     h = hashlib.sha256()
+    h.update(f"canvas={delivery_size()[0]}x{delivery_size()[1]}".encode())
     combined = render_dir / "combined.mp4"
     if combined.is_file():
         h.update(str(combined.stat().st_size).encode())
