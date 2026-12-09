@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import statistics
 from datetime import datetime, timezone
@@ -68,13 +69,20 @@ def listener_holds_cloak(lock_path: Path | None = None) -> bool:
     if not dest.is_file():
         return False
     try:
-        import msvcrt
         with dest.open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                locker, lock, unlock = msvcrt.locking, msvcrt.LK_NBLCK, msvcrt.LK_UNLCK
+            else:
+                # POSIX: advisory flock. The listener's SingleInstance uses
+                # the same primitive for the same lock file.
+                import fcntl
+                locker, lock, unlock = fcntl.flock, fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                locker(handle.fileno(), lock)
             except OSError:
                 return True
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            locker(handle.fileno(), unlock)
             return False
     except OSError:
         return True

@@ -243,8 +243,14 @@ def concat_parts(parts: list[Path], output: Path) -> Path:
     if not parts:
         raise SystemExit("[ERROR] assemble_final: no parts to join")
     for p in parts:
-        if not p.is_file() or p.stat().st_size < 100_000:
+        # A part only has to be a decodable clip, not a big one: the 5 s outro
+        # card is ~69 KB as AV1 at 1280x960, and a flat 100 KB floor rejected it
+        # as "missing/empty" after the capture moved off 1440p (2026-12-06).
+        if not p.is_file() or p.stat().st_size < 8_192:
             raise SystemExit(f"[ERROR] assemble_final: part missing/empty: {p}")
+        if probe_video_params(p) is None:
+            raise SystemExit(
+                f"[ERROR] assemble_final: part unreadable (no video stream): {p}")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_name(output.name + ".part")

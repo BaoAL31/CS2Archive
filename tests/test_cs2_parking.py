@@ -1,6 +1,9 @@
 """Window parking must not move captures outside the desktop."""
+import sys
 from pathlib import Path
 from unittest.mock import Mock
+
+import pytest
 
 
 def test_sequence_cfg_disables_background_sleep():
@@ -10,6 +13,7 @@ def test_sequence_cfg_disables_background_sleep():
     assert 'fps_max_ui 0' in cfg.splitlines()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 window parking")
 def test_park_preserves_visible_window_geometry(monkeypatch):
     from cs2archive import cs2_minimizer as windows
 

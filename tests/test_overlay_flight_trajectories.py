@@ -13,7 +13,7 @@ from pathlib import Path
 def test_flight_clips_do_not_read_trajectories_parquet(monkeypatch, tmp_path):
     import pandas as pd
 
-    import cs2archive.overlay.lineup_freeze as lf
+    import cs2archive.overlay.lineup_select as lf
     import cs2archive.overlay.overlay_utilcams as ou
 
     data_dir = tmp_path / "data"
@@ -49,7 +49,7 @@ def test_flight_clips_do_not_read_trajectories_parquet(monkeypatch, tmp_path):
 
 def test_missing_trajectories_still_warns(monkeypatch, tmp_path, capsys):
     """Dropping the load must not drop the diagnostic."""
-    import cs2archive.overlay.lineup_freeze as lf
+    import cs2archive.overlay.lineup_select as lf
     import cs2archive.overlay.overlay_utilcams as ou
 
     data_dir = tmp_path / "data"

@@ -146,6 +146,16 @@ def test_concat_without_source_audio_stays_video_only(parts, tmp_path):
     assert _audio_params(out) is None
 
 
+def test_filter_complex_script_inlines_when_ffmpeg_lacks_option(tmp_path):
+    from cs2archive.overlay.overlay_encode import _inline_filter_script
+
+    script = tmp_path / "graph.txt"
+    script.write_text("[0:v]null[outv]\n", encoding="utf-8")
+    assert _inline_filter_script(["-filter_complex_script", str(script)]) == [
+        "-filter_complex", "[0:v]null[outv]\n",
+    ]
+
+
 def test_folded_concat_rejects_a_source_with_no_audio(tmp_path):
     silent = tmp_path / "silent.mp4"
     subprocess.run(

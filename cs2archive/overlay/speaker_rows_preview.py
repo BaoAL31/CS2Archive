@@ -39,6 +39,7 @@ from cs2archive.faceit.mix_team_voice import (  # noqa: E402
     _TICKRATE,
     load_team_map,
 )
+from cs2archive import encode  # noqa: E402
 from cs2archive.overlay.talk_segments import _player_talk_segments  # noqa: E402
 
 FONT_PATH = PROJECT_ROOT / "assets" / "fonts" / "Montserrat-Bold.ttf"
@@ -316,10 +317,13 @@ def main() -> None:
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
         "-r", f"{fps:.6f}", "-i", "pipe:0",
         "-filter_complex",
-        f"[0:v][1:v]overlay=x={STRIP_X}:y={STRIP_Y}:eof_action=repeat",
+        f"[0:v][1:v]overlay=x={STRIP_X}:y={STRIP_Y}:eof_action=repeat"
+        f"{encode.hw_upload()}",
         "-map", "0:a?",
-        "-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr_hq",
-        "-b:v", "0", "-cq", str(args.cq),
+        # Dev preview: encode through the shared profile table so the strip runs on
+        # whatever hardware this host has (was a hand-typed h264_nvenc list, which
+        # cannot run at all on the AMD/VAAPI box).
+        *encode.codec_args(encode.Profile(preset="p7", cq=args.cq, qp=max(16, min(30, args.cq + 4)))),
         "-c:a", "aac", "-b:a", "192k",
         "-nostats", "-v", "warning",
         "-movflags", "+faststart", str(out),

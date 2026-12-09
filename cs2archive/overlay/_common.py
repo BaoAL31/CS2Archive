@@ -143,12 +143,27 @@ def pip_shadow_pad() -> int:
     return PIP_SHADOW_BLUR + max(abs(PIP_SHADOW_OFFSET[0]), abs(PIP_SHADOW_OFFSET[1])) + 2
 
 
+def pip_capture_dimensions() -> tuple[int, int]:
+    """Fixed high-res source for util-cam flight clips (1920x1080 default).
+
+    The PiP is displayed small, but it must be CAPTURED at a high resolution
+    and Lanczos-downscaled into the square slot. Tying this to the delivered
+    POV height produced 540x304 clips for a 1280x960 POV (2026-12-07) — the
+    original pipeline always rendered flight cams at 1920x1080.
+    """
+    w = max(640, int(settings.pip_capture_width))
+    h = max(360, int(settings.pip_capture_height))
+    w -= w % 2
+    h -= h % 2
+    return w, h
+
+
 def pip_render_dimensions(
     video_height: int = 1440,
     max_simultaneous: int | None = None,
     supersample: float = 1.0,
 ) -> tuple[int, int]:
-    """16:9 render size for util PiPs, derived from displayed PiP size.
+    """16:9 DISPLAY geometry helper (not the capture size).
 
     CS2/HLAE can't render square directly, so we render 16:9 then center-crop
     to square (height x height) in the overlay step. The required render

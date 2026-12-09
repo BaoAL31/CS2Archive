@@ -44,6 +44,7 @@ from pathlib import Path
 from cs2archive.overlay._common import (  # noqa: E402
     cameras_for_util_type,
     clip_is_done,
+    pip_capture_dimensions,
     pip_render_dimensions,
     PIP_MAX_SIMULTANEOUS as _DEFAULT_PIP_MAX,
     prefer_cs2util_scripts,
@@ -61,6 +62,140 @@ from render.batch_csdm import (
 )
 from render.paths import util_render_slug, clip_name_for_cameras
 from build_player_manifest import build_manifest
+
+from cs2archive.render.capture_tmpfs import ensure_capture_tmpfs, tga_burst_bytes
+from cs2archive.render.stream_encoder import DONE, SENTINEL, StreamCapture
+
+
+# ---------------------------------------------------------------------------
+# Capture staging (tmpfs + streaming encoder)
+# ---------------------------------------------------------------------------
+
+# CSDM's batch config framerate (csdm_session._build_multi_spot_config).
+UTIL_CAPTURE_FPS = 64
+
+
+def _csgo_dir() -> Path:
+    """CS2's ``game/csgo`` — where startmovie writes ``movie/`` and ``csdm/movie/``."""
+    from cs2archive.config import settings
+
+    return Path(settings.cs2_cfg_dir).parent
+
+
+def _chunk_capture_seconds(chunk: list[BatchSpotJob]) -> float:
+    """Worst-case capture span for a whole chunk, in seconds.
+
+    CSDM 2.x accumulates every TGA until batch end, so the staging target has
+    to hold the entire chunk, not one spot. The exact sequence windows only
+    exist once CSDM resolves them, so bound each spot from its own ticks
+    (throw -> detonate, clamped) instead.
+    """
+    total = 0.0
+    for entry in chunk:
+        try:
+            span = (
+                int(entry.job["detonate_tick"]) - int(entry.job["throw_tick"])
+            ) / UTIL_CAPTURE_FPS
+        except (KeyError, TypeError, ValueError):
+            span = 8.0
+        total += min(15.0, max(3.0, span)) + 2.0
+    return total
+
+
+def _start_stream_capture(
+    session_dir: Path, chunk: list[BatchSpotJob], width: int, height: int,
+) -> StreamCapture:
+    """Stage util-cam TGAs on tmpfs and drain them into VAAPI as CS2 writes.
+
+    Without both halves this path inherits whatever capture symlink the last
+    POV render left behind and nobody frees a frame: PiP frames are small
+    (~1.5 MB at 826x464) but a 30-spot chunk still piles up 10-14 GB until
+    CSDM's batch-end encode, and on the QLC capture volume the write cache
+    cliff drops capture to 8-13 fps.
+
+    ``session_dir`` is ``<work_dir>/<label>``, NOT the directory CSDM actually
+    writes into: the CLI config-file path nests each job one level deeper, in
+    ``<session_dir>/<uuid>/``. CSDM looks for our sentinel in
+    ``dirname(outputFolderPath)`` — i.e. ``session_dir`` — and publishes the
+    resolved windows there too, so that is where the drainer has to live.
+    """
+    csgo = _csgo_dir()
+    burst = tga_burst_bytes(
+        _chunk_capture_seconds(chunk), width, height, UTIL_CAPTURE_FPS,
+    )
+    ensure_capture_tmpfs(csgo, burst)
+    # sequences=None: CSDM publishes its resolved windows to
+    # <session_dir>/.cs2archive-sequences.json when it sees our sentinel, and
+    # the payload names the <uuid> dir the mp4s must land in.
+    cap = StreamCapture(
+        session_dir, None,
+        fps=UTIL_CAPTURE_FPS, width=width, height=height,
+        capture_root=csgo / "csdm" / "movie",
+    )
+    cap.start()
+    return cap
+
+
+def _stop_stream_capture(cap: StreamCapture, strict: bool) -> None:
+    """Join the drainer. ``strict`` re-raises an encoder failure."""
+    try:
+        cap.stop()
+    except Exception as exc:  # noqa: BLE001 — surfaced, never swallowed silently
+        if strict:
+            raise
+        print(f"  [stream] encoder teardown after a failed batch: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def _job_needs_csdm(entry: BatchSpotJob) -> bool:
+    """Mirror CS2UtilArchive's per-token resume short-circuit.
+
+    ``render_spot_batch()
+    (``scripts/render/csdm_session.py``) stashes ``reusable_csdm_tokens`` on
+    each job and skips the CSDM launch entirely when no sequence needs
+    recording. The stream watcher must make the same decision: otherwise it
+    waits for a sentinel that CSDM was never asked to publish, then reports a
+    bogus encoder failure after the clips were successfully finalized from
+    reusable standalones.
+    """
+    from scripts.render.cameras import CSDM_CAMERA_TOKENS, parse_camera_tokens
+    from scripts.render.resume import reusable_csdm_tokens
+
+    if entry.job.get("burst_mode") == "per-throw":
+        # Partial bursts deliberately bypass token reuse (see render_spot_batch).
+        return True
+
+    cameras = parse_camera_tokens(
+        entry.job.get("cameras", ""),
+        default=["thrower", "flight", "detonate"],
+    )
+    reusable = reusable_csdm_tokens(entry.job, entry.util_dir)
+    for token in cameras:
+        if token not in CSDM_CAMERA_TOKENS:
+            continue
+        if token == "detonate" and "flight" in cameras:
+            # session_plan shares the flight sequence; detonate records nothing.
+            continue
+        if (
+            token == "flight"
+            and "thrower" in cameras
+            and "thrower" not in reusable
+        ):
+            # The recorded thrower sequence already covers the flight window.
+            continue
+        if token not in reusable:
+            return True
+    return False
+
+
+def _needs_csdm_launch(entries: list[BatchSpotJob]) -> bool:
+    return any(_job_needs_csdm(entry) for entry in entries)
+
+
+def _clear_stale_stream_markers(session_dir: Path) -> None:
+    """Remove markers from a previous aborted run when CSDM will not launch."""
+    for name in (SENTINEL, DONE, ".cs2archive-sequences.json"):
+        (session_dir / name).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -481,11 +616,11 @@ def _pip_render_size(
     pip_height: int | None = None,
     supersample: float = 1.0,
 ) -> tuple[int, int]:
-    """Resolve pip 16:9 render dimensions.
+    """Resolve the fixed 16:9 SOURCE resolution for flight clips.
 
-    Explicit pip_width/pip_height win (even-rounded). Otherwise derive from
-    displayed pip geometry so render res tracks PIP_MAX_SIMULTANEOUS. Only
-    used for pip rendering — main POV stays at 2560x1440.
+    Explicit pip_width/pip_height win (even-rounded). Otherwise always return
+    the configured high-res capture size (1920x1080 default). The delivered
+    POV height only affects the final square PiP slot, never this source.
     """
     if pip_width and pip_height:
         w, h = int(pip_width), int(pip_height)
@@ -494,12 +629,9 @@ def _pip_render_size(
         if h % 2 == 1:
             h += 1
         return w, h
-    if _HAS_PIP_SIZING and pip_render_dimensions is not None:
-        vh = int(video_height) if video_height else 1440
-        pm = int(pip_max) if pip_max is not None else _DEFAULT_PIP_MAX
-        return pip_render_dimensions(vh, pm, supersample=supersample)
-    # Fallback pre-patch default (pip waste): 1920x1080
-    return 1920, 1080
+    # Flight clips are a fixed high-res SOURCE, downscaled later in the
+    # overlay. Never derive from the delivered POV height.
+    return pip_capture_dimensions()
 
 
 def _flight_clip_tail_stale(clip: Path, tid: str, throws_df) -> bool:
@@ -626,7 +758,8 @@ def _render_util_cams(
         by_demo[d].sort(key=lambda e: int(e.job["throw_tick"]))
 
     rw, rh = _pip_render_size(video_height, pip_max, pip_width, pip_height, pip_supersample)
-    print(f"[render] pip render size {rw}x{rh} (video_height={video_height or 1440} pip_max={pip_max if pip_max is not None else _DEFAULT_PIP_MAX} supersample={pip_supersample:.2f})")
+    print(f"[render] pip render size {rw}x{rh} (fixed high-res capture; "
+          f"delivered video_height={video_height or 'unknown'})")
     options = BatchRenderOptions(
         data_dir=str(data_dir),
         demos_dir=str(demos_dir),
@@ -681,13 +814,28 @@ def _render_util_cams(
             )
             print(f"  Spots: {tick_order}", flush=True)
             t0 = time.time()
+            session_dir = work_dir / label
+            if dry_run or not _needs_csdm_launch(chunk):
+                cap = None
+                _clear_stale_stream_markers(session_dir)
+                print(
+                    "  [stream] no CSDM launch (all tokens reusable or dry-run); "
+                    "stream encoder not started",
+                    flush=True,
+                )
+            else:
+                cap = _start_stream_capture(session_dir, chunk, rw, rh)
             try:
                 outputs = render_spot_batch(
                     chunk, work_dir, options, batch_label=label,
                 )
             except Exception as exc:
+                if cap is not None:
+                    _stop_stream_capture(cap, strict=False)
                 print(f"  [batch] FAILED: {exc}", file=sys.stderr, flush=True)
                 return 2
+            if cap is not None:
+                _stop_stream_capture(cap, strict=True)
             elapsed = time.time() - t0
             per_spot = elapsed / max(1, len(outputs))
             print(

@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = _SCRIPTS_DIR.parent
 
+from cs2archive import encode
 from cs2archive.config import settings  # noqa: E402
 
 STORAGE = PROJECT_ROOT / ".bilibili_storage.json"
@@ -98,11 +99,20 @@ def ensure_bili_video(src: Path) -> Path:
         f"re-encoding {src.name} ({src.stat().st_size / 1e9:.2f} GB) → "
         f"{out.name} (1080p ~15 Mbps) for bilibili size limit"
     )
+    # Decode on the GPU only where CUDA exists; the encoder follows the host
+    # (NVENC on Windows, VAAPI elsewhere). The scale is DOWNSCALE-ONLY: a master
+    # already at or below 1080p is passed through rather than enlarged, and the
+    # 18M ceiling is bilibili's ingest spec, not a quality choice.
+    hw_decode = ["-hwaccel", "cuda"] if encode.IS_WINDOWS else []
+    if encode.IS_WINDOWS:
+        codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                      "-b:v", "15M", "-maxrate", "18M", "-bufsize", "30M"]
+    else:
+        codec_args = encode.BILIBILI._vaapi()
     cmd = [
-        ff, "-y", "-hwaccel", "cuda", "-i", str(src),
-        "-vf", "scale=1920:1080:flags=lanczos",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
-        "-b:v", "15M", "-maxrate", "18M", "-bufsize", "30M",
+        ff, "-y", *hw_decode, "-i", str(src),
+        "-vf", f"scale=-2:'min(1080,ih)':flags=lanczos{encode.hw_upload()}",
+        *codec_args,
         "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k",
         "-movflags", "+faststart",

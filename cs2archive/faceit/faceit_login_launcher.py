@@ -2,6 +2,7 @@
 log in manually. Session saved to .sessions/faceit/ and reused by scrapers.
 Keeps browser open until user closes it (or Ctrl-C).
 """
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -15,14 +16,25 @@ URL = sys.argv[1] if len(sys.argv) > 1 else (
 
 def main():
     PROFILE.mkdir(parents=True, exist_ok=True)
+    options = {
+        "headless": False,
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            # Existing hyprland.lua scraper-browsers rule parks
+            # ^scraper-chromium$ on workspace 9 silent, no focus.
+            "--class=scraper-chromium",
+        ],
+        "ignore_default_args": ["--enable-automation"],
+        "viewport": {"width": 1920, "height": 1080},
+    }
+    if shutil.which("google-chrome") or shutil.which("google-chrome-stable"):
+        options["channel"] = "chrome"
+    else:
+        chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+        if chromium:
+            options["executable_path"] = chromium
     with sync_playwright() as p:
-        browser = p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE),
-            headless=False,
-            channel="chrome",
-            args=["--disable-blink-features=AutomationControlled"],
-            viewport={"width": 1920, "height": 1080},
-        )
+        browser = p.chromium.launch_persistent_context(str(PROFILE), **options)
         page = browser.new_page()
         page.goto(URL, wait_until="domcontentloaded")
         print(f"[faceit_login_launcher] Opened {URL}")

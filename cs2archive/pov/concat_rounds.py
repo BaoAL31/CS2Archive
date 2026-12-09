@@ -818,7 +818,11 @@ def _write_filter_script(filter_complex: str) -> str:
 
 
 def _encode_scaled(src: Path, dst: Path, w: int, h: int, scaling_mode: str) -> None:
-    """Single encode: resample (stretch and/or upscale) straight to target WxH."""
+    """Single encode: resample straight to target WxH (explicit --width/--height only).
+
+    Never reached on the default path — the master is delivered at its capture
+    resolution unless a caller asks for a specific size.
+    """
     src_mb = src.stat().st_size / 1024 / 1024
     gpu_vf = _scale_vf_gpu(w, h)
 
@@ -833,13 +837,23 @@ def _encode_scaled(src: Path, dst: Path, w: int, h: int, scaling_mode: str) -> N
     # Plain path: GPU decode -> scale_cuda -> nvenc, all in GPU memory.
     # No -pix_fmt: forcing it inserts a CPU auto_scale that can't convert
     # from the CUDA frames scale_cuda hands to nvenc.
-    print(f"\n  [Scale] {src_mb:.0f} MB -> {w}x{h} (GPU scale_cuda lanczos + NVENC CQ8)...",
+    _how = "GPU scale_cuda lanczos + NVENC" if encode.IS_WINDOWS else "lanczos + VAAPI"
+    print(f"\n  [Scale] {src_mb:.0f} MB -> {w}x{h} ({_how})...",
           end=" ", flush=True)
-    cmd = [
-        FFMPEG, "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-        "-i", str(src),
-        "-vf", gpu_vf,
-    ]
+    if encode.IS_WINDOWS:
+        cmd = [
+            FFMPEG, "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", str(src),
+            "-vf", gpu_vf,
+        ]
+    else:
+        # AMD/Intel: same resample, done on the CPU then uploaded for the VAAPI
+        # encoder (there is no scale_cuda on this host and no CUDA decode).
+        cmd = [
+            FFMPEG, "-y", "-i", str(src),
+            "-vf", f"scale={w}:{h}:flags=lanczos,setsar=1"
+                   f"{encode.hw_upload()},fps=60",
+        ]
     pix_args = []
     cmd += [
         # p5 not p7: scale output is mezzanine (overlay re-encodes final at
@@ -933,12 +947,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Concatenate round clips into one video")
     parser.add_argument("folder", help="Folder containing batch-*.mp4 files")
     parser.add_argument("--output", "-o", help="Output path (default: folder/combined.mp4)")
-    parser.add_argument("--width", type=int, default=2560, help="Target width")
-    parser.add_argument("--height", type=int, default=1440, help="Target height")
+    parser.add_argument(
+        "--width", type=int, default=None,
+        help="Target width. Omit (default) to keep the capture resolution — "
+             "the master is never upscaled or stretched implicitly.",
+    )
+    parser.add_argument(
+        "--height", type=int, default=None,
+        help="Target height. Omit (default) to keep the capture resolution.",
+    )
     parser.add_argument(
         "--scaling-mode",
         default="Stretched",
-        help="Ignored for encode (always stretch to target). Kept for backlog/CLI compat.",
+        help="Ignored for encode. Kept for backlog/CLI compat.",
     )
     parser.add_argument(
         "--allow-gaps",
@@ -951,15 +972,15 @@ def main() -> None:
         "--defer-scale",
         action="store_true",
         default=False,
-        help="Leave combined.mp4 at the native capture resolution and let the "
-             "overlay encode do the upscale inside its own pass. Saves one full "
-             "encode of the mezzanine (the overlay re-encodes the whole video "
-             "anyway). The overlay step detects the resolution mismatch and "
-             "scales while compositing. NEVER set this for a raw-only run: "
-             "nothing downstream would scale, so the raw variant would ship at "
-             "capture resolution.",
+        help="DEPRECATED no-op. combined.mp4 always stays at the capture "
+             "resolution now; nothing downstream upscales it.",
     )
     args = parser.parse_args()
+    if args.defer_scale:
+        print("  [note] --defer-scale is a no-op: the master is never scaled")
+    # A scale only happens when the caller asks for one explicitly. Both
+    # dimensions are required — a single axis would silently distort.
+    target = (args.width, args.height) if (args.width and args.height) else None
 
     folder = Path(args.folder)
     if not folder.is_dir():
@@ -974,26 +995,19 @@ def main() -> None:
         # writing it (otherwise the overlay refuses and the pipeline loops).
         ensure_round_offsets_sidecar(folder)
         vid_w, vid_h = _get_resolution(combined)
-        at_target = (vid_w, vid_h) == (args.width, args.height)
-        if at_target:
+        if target is None or (vid_w, vid_h) == target:
             print(f"  [Skip] combined.mp4 already {vid_w}x{vid_h}, no clips left")
             mb = combined.stat().st_size / 1024 / 1024
             print(f"\nDone. {combined} ({mb:.0f} MB)")
             return
-        if args.defer_scale:
-            print(f"  [Skip scale] combined.mp4 stays {vid_w}x{vid_h} — the "
-                  f"overlay encode scales to {args.width}x{args.height}")
-            mb = combined.stat().st_size / 1024 / 1024
-            print(f"\nDone. {combined} ({mb:.0f} MB)")
-            return
         print(f"  [Resume scale] combined.mp4 is {vid_w}x{vid_h}, scaling to "
-              f"{args.width}x{args.height}...")
+              f"{target[0]}x{target[1]}...")
         scaled = folder / "_scaled.mp4"
         for p in folder.glob("_scaled*"):
             if not _is_valid_video(p):
                 p.unlink(missing_ok=True)
         if not scaled.exists():
-            _encode_scaled(combined, scaled, args.width, args.height, args.scaling_mode)
+            _encode_scaled(combined, scaled, target[0], target[1], args.scaling_mode)
         scaled.replace(combined)
         mb = combined.stat().st_size / 1024 / 1024
         print(f"\nDone. {combined} ({mb:.0f} MB)")
@@ -1005,22 +1019,21 @@ def main() -> None:
         print(f"[ERROR] {e}")
         sys.exit(1)
 
-    # One encode: stretch/pillarbox + upscale to final 16:9 size (no 1080p middle).
+    # No scale unless the caller explicitly asked for a target size: the master
+    # is delivered at whatever CS2 rendered. Resampling it here bought nothing
+    # the game had not already done and cost a full GPU encode of the mezzanine.
     vid_w, vid_h = _get_resolution(combined)
-    if (vid_w, vid_h) == (args.width, args.height):
+    if target is None:
+        print(f"\n  [No scale] Master kept at capture resolution {vid_w}x{vid_h}")
+    elif (vid_w, vid_h) == target:
         print(f"\n  [Skip scale] Already {vid_w}x{vid_h}")
-    elif args.defer_scale:
-        # The overlay encode re-encodes the whole video anyway, so it can do the
-        # upscale in the same pass — one full encode of the mezzanine saved.
-        print(f"\n  [Skip scale] {vid_w}x{vid_h} kept native — the overlay "
-              f"encode scales to {args.width}x{args.height}")
     else:
         scaled = folder / "_scaled.mp4"
         if scaled.exists() and not _is_valid_video(scaled):
             print(f"\n  [Cleanup] Removing corrupt {scaled.name}")
             scaled.unlink()
         if not scaled.exists():
-            _encode_scaled(combined, scaled, args.width, args.height, args.scaling_mode)
+            _encode_scaled(combined, scaled, target[0], target[1], args.scaling_mode)
         scaled.replace(combined)
 
     if args.output:

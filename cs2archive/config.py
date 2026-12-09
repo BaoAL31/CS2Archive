@@ -30,6 +30,23 @@ class Settings(BaseSettings):
 
     # ── Paths ─────────────────────────────────────────────────────────────
     demo_storage_dir: Path = Field(default=Path("./demos"), description="Root directory for downloaded demos")
+    # Linux CSDM startmovie override: raw BGRA frames are expensive, so capture
+    # at 1080p and let concat upscale to the 2560x1440 upload target.
+    desktop_width: int | None = Field(default=None, validation_alias="CS2ARCHIVE_DESKTOP_WIDTH")
+    desktop_height: int | None = Field(default=None, validation_alias="CS2ARCHIVE_DESKTOP_HEIGHT")
+    upload_max_mbps: float = Field(
+        default=10.0,
+        validation_alias="CS2ARCHIVE_UPLOAD_MAX_MBPS",
+        description="Cap YouTube uploads so ACKs/cloud calls are not starved (0 disables)",
+    )
+    # Util-cam flight clips are composited into a small PiP, but they must be
+    # CAPTURED at a fixed high resolution and downscaled by Lanczos in the
+    # overlay. Never derive this from the delivered POV height: a 1280x960 POV
+    # would otherwise ship 304p PiPs. Original pipeline default: 1920x1080.
+    pip_capture_width: int = Field(
+        default=1920, validation_alias="CS2ARCHIVE_PIP_CAPTURE_WIDTH")
+    pip_capture_height: int = Field(
+        default=1080, validation_alias="CS2ARCHIVE_PIP_CAPTURE_HEIGHT")
     csdm_cmd: str = Field(
         default=r"C:\Users\jembo\AppData\Local\Programs\cs-demo-manager\csdm.cmd",
         description="cs-demo-manager CLI (csdm.cmd)",
@@ -138,6 +155,13 @@ settings = Settings()
 
 
 def apply_runtime_env() -> None:
-    """Point HuggingFace caches at the configured drive before hub imports."""
+    """Export configured paths/caps before hub imports and capture sizing."""
     os.environ.setdefault("HF_HOME", str(settings.hf_home))
     os.environ.setdefault("HF_HUB_CACHE", str(settings.hf_hub_cache))
+    for key, value in (
+        ("CS2ARCHIVE_DESKTOP_WIDTH", settings.desktop_width),
+        ("CS2ARCHIVE_DESKTOP_HEIGHT", settings.desktop_height),
+        ("CS2ARCHIVE_UPLOAD_MAX_MBPS", settings.upload_max_mbps),
+    ):
+        if value is not None:
+            os.environ.setdefault(key, str(value))

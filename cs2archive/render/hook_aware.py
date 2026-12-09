@@ -26,6 +26,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from cs2archive.config import settings
+
 # Image names of every process a CSDM/HLAE render spawns. Killing the whole
 # tree (taskkill /t) is essential — csdm launches HLAE which launches ffmpeg,
 # and a plain /im kill leaves the children (especially ffmpeg) running.
@@ -78,8 +80,9 @@ _MIN_VIDEO_BYTES = 1_048_576  # 1 MB
 
 # Steam-online HLAE latch: overlay inject / steam://run relaunch drops AfxHookSource2.
 CS2_APP_ID = "730"
-STEAM_DIR = Path(r"D:\Steam")
-CS2_GAME_DIR = STEAM_DIR / "steamapps" / "common" / "Counter-Strike Global Offensive"
+STEAM_DIR = Path(settings.steam_exe).parent
+# cs2_cfg_dir is <game>/csgo/cfg, so two parents up is <game>.
+CS2_GAME_DIR = Path(settings.cs2_cfg_dir).parent.parent
 CSDM_SETTINGS = Path.home() / ".csdm" / "settings.json"
 _OVERLAY_DLLS = (
     "GameOverlayRenderer64.dll",

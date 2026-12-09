@@ -38,7 +38,7 @@ from cs2archive.hud_score_blur import (  # noqa: E402
 )
 from cs2archive.chat_hide import CHAT_HIDE_CFG  # noqa: E402
 from cs2archive.config import settings  # noqa: E402
-from cs2archive.csdm_segments import sequence, tick_range_config  # noqa: E402
+from cs2archive.csdm_segments import linux_video, sequence, tick_range_config  # noqa: E402
 from cs2archive import encode
 
 CSDM = settings.csdm_cmd
@@ -240,6 +240,10 @@ def _write_hud_stamp(out_dir: Path) -> None:
 
 
 def _ffmpeg_settings(use_cpu: bool = False) -> dict:
+    csdm_capture = (
+        ("libx264", "-preset medium -pix_fmt yuv420p") if use_cpu
+        else ("h264_nvenc", "-cq 14 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1")
+    ) if encode.IS_WINDOWS else linux_video()
     if use_cpu:
         return {
             "constantRateFactor": 16,
@@ -255,11 +259,13 @@ def _ffmpeg_settings(use_cpu: bool = False) -> dict:
     return {
         "constantRateFactor": 14,
         "videoContainer": "mp4",
-        "videoCodec": "h264_nvenc",
+        # Capture codec follows the host (NVENC on Windows, VAAPI on the AMD box):
+        # `-cq`/`-profile:v` are nvenc options and fail outright on vaapi.
+        "videoCodec": csdm_capture[0],
         "audioCodec": "aac",
         "audioBitrate": 256,
         "inputParameters": "",
-        "outputParameters": "-cq 14 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1",
+        "outputParameters": csdm_capture[1],
         "customLocationEnabled": True,
         "customExecutableLocation": FFMPEG,
     }
@@ -347,10 +353,10 @@ def _prepare_avatar_overlay(
 def _resolve_player_resolution(steam_id: str) -> tuple[int, int, str]:
     """Capture resolution for this POV's shorts render.
 
-    Same policy as the POV / hook / intro renders (CR-17): the pro's own
-    resolution is ignored — capture at the aspect-correct machine maximum
-    (``cs2archive/capture_res.py``), so a 4:3 POV renders 1440x1080 rather than
-    the pro's 1280x960 and the HUD scale matches the 16:9 clips.
+    Same policy as the POV / hook / intro renders (2026-12): the pro's own
+    resolution IS the capture size (``cs2archive/capture_res.py``), so a 4:3
+    POV at 1280x960 renders 1280x960 — their HUD/crosshair pixel geometry, and
+    far fewer pixels to capture.
 
     Returns: (width, height, scaling_mode) where scaling_mode is one of
     "Stretched", "Black Bars", "Native" (per prosettings/launch options) — it
@@ -588,6 +594,23 @@ def _find_sequence_files(search_dir: Path, num_expected: int, shorts: list[dict]
         _dbg("find", f"found {len(files)} sequence dirs")
         return files
 
+    # Linux CSDM's CLI path writes into a UUID child and names the file
+    # ``sequence-N-tick-A-to-B.mp4``; HLAE's Windows path used numbered
+    # ``N-sequence/video.mp4`` directories. Find both layouts before deciding
+    # the render produced nothing. Recursive order by tick/name keeps multi-
+    # segment hooks and intros deterministic.
+    nested = sorted(
+        (p for p in search_dir.rglob("sequence-*-tick-*-to-*.mp4")
+         if not p.name.endswith("-kill_feed.mp4")),
+        key=lambda p: (
+            int(re.match(r"sequence-(\d+)", p.name).group(1))
+            if re.match(r"sequence-(\d+)", p.name) else 0,
+            str(p),
+        ),
+    )
+    if nested and not seq_dirs:
+        return nested
+
     flat = [p for p in search_dir.glob("sequence-*-tick-*-to-*.mp4")
             if not p.name.endswith("-kill_feed.mp4")]
     if flat and shorts:
@@ -648,14 +671,16 @@ def _render_kill_feed_pip(
     kf_w, kf_h, kf_x, kf_y = _killfeed_crop_box(src_width, src_height)
     vf = f"crop={kf_w}:{kf_h}:{kf_x}:{kf_y}"
     if use_cpu:
-        vcodec = ["-c:v", "libx264", "-crf", "16", "-preset", "medium"]
+        vcodec = ["-c:v", "libx264", "-crf", "16", "-preset", "medium",
+                  "-profile:v", "high", "-pix_fmt", "yuv420p"]
     else:
-        vcodec = [*encode.codec_args(encode.EDIT_BARE)]
+        vcodec = [*encode.codec_args(encode.EDIT_BARE),
+                  *encode.delivery_tags(encode.EDIT_BARE, "4.2")]
+        vf += encode.hw_upload()
     cmd = [
         FFMPEG, "-y", "-i", str(src),
         "-vf", vf,
         *vcodec,
-        "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-an",
         "-movflags", "+faststart",
         str(dst),
@@ -676,7 +701,7 @@ def _composite_9x16(
     dst: Path,
     src_width: int = _DEFAULT_SRC_WIDTH,
     src_height: int = _DEFAULT_SRC_HEIGHT,
-    scale: float = 2.0,
+    scale: float = 1.0,
     blur_radius: int = 50,
     darken_factor: float = 1.0,
     kill_feed: bool = True,
@@ -734,8 +759,11 @@ def _composite_9x16(
         vcodec_composite = ["-c:v", "libx264", "-crf", "16", "-preset", "medium", "-profile:v", "high", "-pix_fmt", "yuv420p"]
         hwaccel_prefix: list[str] = []
     else:
-        vcodec_composite = [*encode.codec_args(encode.EDIT_BARE), "-b:v", "0", "-profile:v", "high", "-pix_fmt", "yuv420p", "-level", "4.2"]
-        hwaccel_prefix = ["-hwaccel", "cuda"]
+        vcodec_composite = [*encode.codec_args(encode.EDIT_BARE), "-b:v", "0",
+                            *encode.delivery_tags(encode.EDIT_BARE, "4.2")]
+        # CUDA decode only exists on the Windows/NVIDIA host; elsewhere the
+        # encode is VAAPI and decode stays on the CPU.
+        hwaccel_prefix = ["-hwaccel", "cuda"] if encode.IS_WINDOWS else []
 
     # 4:3 stretched players: pre-stretch source to 16:9 horizontally so
     # bg/fg/pip all see a 16:9 source. Stretch target height = round(W_src * 9/16)
@@ -861,9 +889,10 @@ def _composite_9x16(
                 f"(main_h-overlay_h-{avatar_bottom_margin})[out]"
             )
 
+        filter_str += f";[out]format=nv12{encode.hw_upload()}[enc]"
         cmd.extend([
             "-filter_complex", filter_str,
-            "-map", "[out]", "-map", "0:a?",
+            "-map", "[enc]", "-map", "0:a?",
             *vcodec_composite,
             "-c:a", "copy",
             "-movflags", "+faststart",
@@ -895,6 +924,9 @@ def _composite_9x16(
                 f"(main_h-overlay_h-{avatar_bottom_margin})[out]"
             )
             cmd[cmd.index("-filter_complex") + 1] = vf
+        vf += f";[out]format=nv12{encode.hw_upload()}[enc]"
+        cmd[cmd.index("-filter_complex") + 1] = vf
+        cmd[cmd.index("[out]", cmd.index("-map"))] = "[enc]"
 
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
@@ -915,7 +947,7 @@ def render_shorts(
     timeline_path: Path,
     player: str | None = None,
     batch_size: int = 0,
-    scale: float = 2.0,
+    scale: float = 1.0,
     pip_scale: float = 1.0,
     composite_only: bool = False,
     name: str | None = None,
@@ -1181,8 +1213,9 @@ def main() -> int:
     ap.add_argument("--output", "-o", type=Path, default=None, help="Override output directory")
     ap.add_argument("--batches", type=int, default=0,
                    help="Shorts per batch (0 = all in one)")
-    ap.add_argument("--scale", type=float, default=2.0,
-                   help="Foreground scale multiplier (1.0 = fit canvas, 2.0 = 2x zoom with centre crop)")
+    ap.add_argument("--scale", type=float, default=1.0,
+                   help="Foreground scale multiplier (1.0 = fit the whole frame, no "
+                        "enlargement; >1.0 = zoom-crop, which enlarges the crop)")
     ap.add_argument("--pip-scale", type=float, default=0.0,
                    help="Kill feed scale multiplier (0.0 = auto-fill top banner height)")
     ap.add_argument("--composite-only", action="store_true",
@@ -1230,6 +1263,12 @@ def main() -> int:
                    help="Disable auto GPU-busy detection (default: auto-detect; GPU busy -> CPU).")
     args = ap.parse_args()
 
+    from cs2archive.render.capture_tmpfs import ensure_capture_tmpfs, tga_burst_bytes
+    # A Short is <= 60s; a 60s capture at 2560x1440@60 is ~37GB of TGAs,
+    # which does NOT fit the 32GB tmpfs — ensure_capture_tmpfs declines
+    # to disk for exactly those and stages shorter captures on tmpfs.
+    ensure_capture_tmpfs(Path(settings.cs2_cfg_dir).parent,
+                         tga_burst_bytes(60, 2560, 1440, 60))
     try:
         if args.no_auto:
             use_cpu = args.cpu and not args.gpu

@@ -451,7 +451,10 @@ def test_spawn_upload_opens_new_console(monkeypatch):
     cmd = ["python", "-u", "cs2archive/upload/upload_youtube.py", "video.mp4"]
     _spawn_upload_terminal(cmd, dry_run=False)
     assert captured["cmd"] == cmd
-    assert captured["kwargs"].get("creationflags") == subprocess.CREATE_NEW_CONSOLE
+    if sys.platform == "win32":
+        assert captured["kwargs"].get("creationflags") == subprocess.CREATE_NEW_CONSOLE
+    else:
+        assert "creationflags" not in captured["kwargs"]
 
 
 def test_start_upload_after_pipeline_dry_run_does_not_popen(monkeypatch):
@@ -483,7 +486,10 @@ def test_start_upload_spawns_upload_pending_for_this_meta(monkeypatch, tmp_path:
     assert "upload_youtube.py" not in joined
     assert str(meta_path.parent) in captured["cmd"]
     assert "--limit" in captured["cmd"]
-    assert captured["kwargs"].get("creationflags") == subprocess.CREATE_NEW_CONSOLE
+    if sys.platform == "win32":
+        assert captured["kwargs"].get("creationflags") == subprocess.CREATE_NEW_CONSOLE
+    else:
+        assert "creationflags" not in captured["kwargs"]
 
 
 FACEIT_CARD = {
@@ -1045,7 +1051,6 @@ def test_pipeline_lock_is_detected_not_treated_as_free(tmp_path, monkeypatch):
     3 strikes the listener stopped dead while a healthy render held the lock
     (2026-10-13 00:53). Busy is not broken.
     """
-    import msvcrt
     import os
 
     import cs2archive.listener.daemon as daemon
@@ -1054,15 +1059,23 @@ def test_pipeline_lock_is_detected_not_treated_as_free(tmp_path, monkeypatch):
     (root / ".pipeline").mkdir()
     monkeypatch.setattr(daemon, "ROOT", root)
 
+    def _lock(fd: int, *, acquire: bool) -> None:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN)
+
     assert daemon._pipeline_lock_held() is False      # free
 
     fd = (root / ".pipeline" / "pipeline.lock").open("r+b")
     lock = os.open(str(root / ".pipeline" / "pipeline.lock"), os.O_RDWR)
-    msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
+    _lock(lock, acquire=True)
     try:
         assert daemon._pipeline_lock_held() is True   # someone is rendering
     finally:
-        msvcrt.locking(lock, msvcrt.LK_UNLCK, 1)
+        _lock(lock, acquire=False)
         os.close(lock)
         fd.close()
 

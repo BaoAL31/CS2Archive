@@ -34,9 +34,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-_UTIL_SCRIPTS = Path(r"D:\Projects\CS2UtilArchive\scripts")
-_UTIL_ROOT = _UTIL_SCRIPTS.parent
-
 # CR-01: this module's own imports are package-relative now, so the old
 # iterate-and-insert sys.path block is gone. It had to go: the codemod left it
 # remove-only, which stripped the sibling's scripts dir from sys.path.

@@ -47,7 +47,7 @@ MIN_CLIP_BYTES = 100_000
 # prepended with `-c copy` (no re-encode of the main video).
 NVENC_ARGS = [
     *encode.codec_args(encode.FINAL),
-    "-profile:v", "high", "-pix_fmt", "yuv420p",
+    *encode.delivery_tags(encode.FINAL),
     "-color_range", "tv", "-colorspace", "bt709",
     "-color_primaries", "bt709", "-color_trc", "bt709",
 ]
@@ -127,7 +127,7 @@ def build_hook_filter(vid_idx: list[int], aud_idx: list[int], end_fade: float,
     if end_fade > 0:
         fade_start = max(total - end_fade, 0.0)
         vtail += f",fade=t=out:st={fade_start:.3f}:d={end_fade:g}"
-    parts.append(f"{vtail}[outv]")
+    parts.append(f"{vtail}{encode.hw_upload()}[outv]")
     if end_fade > 0:
         fade_start = max(total - end_fade, 0.0)
         parts.append(f"[ja]afade=t=out:st={fade_start:.3f}:d={end_fade:g}[outa]")

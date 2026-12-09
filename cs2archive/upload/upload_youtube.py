@@ -51,6 +51,33 @@ RETRIABLE_STATUS_CODES = [500, 502, 503, 504]
 # behind ~20 backoff sleeps; the repo's rule is 3 for everything retrying.
 MAX_RETRIES = 3
 
+# YouTube uploads are resumable over HTTP and have no built-in rate limit. On
+# this line a saturated upstream kills every other activity (video calls,
+# cloud LLMs, even page loads: the ACKs queue behind the upload). Cap the
+# average transfer so there is room left:
+#
+#   CS2ARCHIVE_UPLOAD_MAX_MBPS   default 6.0 Mbit/s
+#
+# Measured on this host (2026-12-07): ~7.4 Mbit/s is the clean speedtest
+# upload, and the YouTube client sustained ~11.5 Mbit/s at 99% CPU-free —
+# more than the line can carry without queueing. 6 leaves ~20% headroom.
+# Setting 0 disables the cap.
+def _upload_cap_mbps() -> float:
+    from cs2archive.config import apply_runtime_env, settings
+
+    apply_runtime_env()
+    return max(0.0, float(settings.upload_max_mbps))
+
+
+# Small chunks make the pacing smooth: 1 MiB at 6 Mbit/s is ~1.4 s of send time.
+# googleapiclient sends one chunk per next_chunk() call, so we sleep between
+# chunks to hold the average. Bigger chunks are allowed when the cap is higher.
+def _upload_chunk_size(cap_mbps: float) -> int:
+    if cap_mbps <= 0:
+        return 32 * 1024 * 1024
+    target = int(cap_mbps * 1_000_000 / 8 * 1.5)  # ~1.5 s of upload per chunk
+    return max(256 * 1024, min(8 * 1024 * 1024, target))
+
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 THUMB_SCOPES = ["https://www.googleapis.com/auth/youtube"]
 CLIENT_SECRET = "client_secret.json"
@@ -396,7 +423,12 @@ def upload_video(
     if tags:
         body["snippet"]["tags"] = tags
 
-    media = MediaFileUpload(video_path, chunksize=32 * 1024 * 1024, resumable=True)
+    cap_mbps = _upload_cap_mbps()
+    chunk_size = _upload_chunk_size(cap_mbps)
+    media = MediaFileUpload(video_path, chunksize=chunk_size, resumable=True)
+    if cap_mbps:
+        print(f"  Upload cap: {cap_mbps:g} Mbit/s "
+              f"({chunk_size / 1024 / 1024:.2f} MiB chunks)", flush=True)
     request = youtube.videos().insert(
         part="snippet,status",
         body=body,
@@ -455,8 +487,16 @@ def upload_video(
     retry = 0
     last_progress = 0
     while response is None:
+        chunk_started = time.monotonic()
         try:
             status, response = request.next_chunk()
+            if cap_mbps and status:
+                # One chunk per call; hold the average to the cap. Only pace
+                # intermediate chunks — the final one has no follow-up.
+                want = chunk_size * 8 / (cap_mbps * 1_000_000)
+                elapsed = time.monotonic() - chunk_started
+                if elapsed < want:
+                    time.sleep(want - elapsed)
             if status:
                 pct = int(status.progress() * 100)
                 if pct != last_progress:

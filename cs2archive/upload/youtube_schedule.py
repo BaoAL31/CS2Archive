@@ -9,7 +9,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def _detect_local_tz() -> str:
-    """Detect local IANA timezone name on Windows."""
+    """Detect the local IANA timezone name (Windows via tzutil, POSIX via TZ/localtime)."""
+    import os
+    from pathlib import Path
+
+    if os.name != "nt":
+        tz = os.environ.get("TZ")
+        if tz:
+            return tz
+        try:
+            target = Path("/etc/localtime").resolve()
+            if "zoneinfo/" in str(target):
+                return str(target).split("zoneinfo/", 1)[1]
+        except OSError:
+            pass
+        return "UTC"
     _WINDOWS_TO_IANA = {
         "SE Asia Standard Time": "Asia/Bangkok",
         "Singapore Standard Time": "Asia/Singapore",

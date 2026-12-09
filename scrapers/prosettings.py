@@ -251,6 +251,18 @@ def _yes_no(value: str | None) -> int | None:
     return None
 
 
+def _outline_mode(value: str | None) -> int | None:
+    """``cl_crosshair_drawoutline`` from a prosettings value.
+
+    "Half" is the game's partial outline (share-code outline mode 2) and must
+    not be collapsed to None or to the full-outline default.
+    """
+    t = (value or "").strip().lower()
+    if t in ("half", "2"):
+        return 2
+    return _yes_no(t)
+
+
 def crosshair_convars(settings: dict, *, screen_height: int = 1440) -> list[str]:
     """CS2 1.41.8+ convars for crosshair fields in prosettings *settings*.
 
@@ -335,13 +347,25 @@ def crosshair_convars(settings: dict, *, screen_height: int = 1440) -> list[str]
 
     for key, cvar in (
         ("cl_crosshairdot", "cl_crosshairdot"),
-        ("cl_crosshair_drawoutline", "cl_crosshair_drawoutline"),
         ("cl_crosshair_recoil", "cl_crosshair_recoil"),
         ("cl_crosshair_t", "cl_crosshair_t"),
     ):
         bit = _yes_no(settings.get(key))
         if bit is not None:
             lines.append(f"{cvar} {bit}")
+
+    # Outline is not a yes/no: prosettings reports "Half" (the game's 2-bit
+    # outline mode) as well as Yes/No. Dropping "Half" left the game default
+    # (full opaque outline) in place, which is invisible at 960p but clearly
+    # wrong at 1440p.
+    outline = _outline_mode(settings.get("cl_crosshair_drawoutline"))
+    if outline is not None:
+        lines.append(f"cl_crosshair_drawoutline {outline}")
+    for key in ("cl_crosshairoutline_r", "cl_crosshairoutline_g",
+                "cl_crosshairoutline_b", "cl_crosshairoutline_a"):
+        val = settings.get(key)
+        if val not in (None, ""):
+            lines.append(f"{key} {val}")
 
     for key in (
         "cl_crosshair_dynamic_splitdist",

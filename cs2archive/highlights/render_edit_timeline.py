@@ -30,7 +30,7 @@ from dataclasses import dataclass
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 from cs2archive.config import settings
-from cs2archive.csdm_segments import sequence, tick_range_config
+from cs2archive.csdm_segments import linux_video, sequence, tick_range_config
 from cs2archive.chat_hide import CHAT_HIDE_CFG
 from cs2archive import encode
 
@@ -85,45 +85,6 @@ def _is_valid_video(path: Path) -> bool:
         capture_output=True, text=True, timeout=10,
     )
     return r.returncode == 0
-
-
-def _encode_scaled(src: Path, dst: Path) -> None:
-    """One-pass scale to 2560x1440 using NVENC (VP9 trick)."""
-    src_mb = src.stat().st_size / 1024 / 1024
-    print(f"  [Scale] {src_mb:.0f} MB -> {TARGET_WIDTH}x{TARGET_HEIGHT} (NVENC CQ14)...", end=" ", flush=True)
-
-    temp = dst.with_suffix(".temp.mp4")
-    cmd = [
-        FFMPEG, "-y", "-i", str(src),
-        "-vf", f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=spline,setsar=1,format=nv12",
-        *encode.codec_args(encode.EDIT),
-        "-profile:v", "high", "-pix_fmt", "yuv420p", "-level", "5.1",
-        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        "-movflags", "+faststart",
-        "-c:a", "copy", str(temp),
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-    if r.returncode != 0:
-        temp.unlink(missing_ok=True)
-        print(f"\n[ERROR] Scale failed: {r.stderr[-300:]}")
-        print("  [Fallback] Retrying with CPU Lanczos + libx264...")
-        vf_cpu = f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos,setsar=1,format=yuv420p"
-        cmd = [
-            FFMPEG, "-y", "-i", str(src),
-            "-vf", vf_cpu,
-            "-c:v", "libx264", "-crf", "15", "-preset", "slow",
-            "-profile:v", "high", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            "-c:a", "copy", str(temp),
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-        if r.returncode != 0:
-            temp.unlink(missing_ok=True)
-            print(f"\n[ERROR] Scale fallback also failed: {r.stderr[-300:]}")
-            sys.exit(1)
-    temp.replace(dst)
-    mb = dst.stat().st_size / 1024 / 1024
-    print(f"OK ({mb:.0f} MB)")
 
 
 def _concat_videos(file_list: list[Path], output: Path) -> Path:
@@ -244,14 +205,19 @@ def _build_csdm_config(
 
 
 def _ffmpeg_settings() -> dict:
+    # Capture encode follows the host: NVENC (`-cq`/`-profile:v`) on Windows, the
+    # VAAPI equivalent on the AMD box — those flags are not vaapi encoder options.
+    capture = (("h264_nvenc",
+                "-cq 14 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1")
+               if encode.IS_WINDOWS else linux_video())
     return {
         "constantRateFactor": 14,
         "videoContainer": "mp4",
-        "videoCodec": "h264_nvenc",
+        "videoCodec": capture[0],
         "audioCodec": "aac",
         "audioBitrate": 256,
         "inputParameters": "",
-        "outputParameters": "-cq 14 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1",
+        "outputParameters": capture[1],
         "customLocationEnabled": True,
         "customExecutableLocation": FFMPEG,
     }
@@ -747,6 +713,11 @@ def main() -> int:
                         help="Render only this batch number (1-indexed). Omit to render all batches.")
     args = parser.parse_args()
 
+    from cs2archive.render.capture_tmpfs import ensure_capture_tmpfs, tga_burst_bytes
+    # Highlight segments vary; budget a 60s worst case — anything that
+    # does not fit the tmpfs captures on disk instead.
+    ensure_capture_tmpfs(Path(settings.cs2_cfg_dir).parent,
+                         tga_burst_bytes(60, 2560, 1440, 60))
     try:
         edit_tl = load_edit_timeline(args.edit_timeline)
         render_edit_timeline(edit_tl, args.demo, args.output,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -42,6 +43,36 @@ def test_smoke_cameras_are_combined_flight_detonate():
     assert cameras_for_util_type("smoke") == "flight,detonate"
     assert ruc._cameras_for_type("molotov") == "flight,detonate"
     assert ruc._cameras_for_type("he") == "flight"
+
+
+def test_stream_capture_matches_render_spot_batch_resume_shortcut(tmp_path: Path):
+    """A finalize-only batch must not wait for a CSDM streaming sentinel.
+
+    render_spot_batch skips CSDM when every camera token already has a
+    standalone clip. Starting StreamCapture anyway produced a bogus
+    ``CSDM never published ...`` error after the combined clips were built.
+    """
+    util_dir = tmp_path / "spot"
+    util_dir.mkdir()
+    tid = "x:e1:s0"
+    entry = SimpleNamespace(
+        job={"cameras": "flight,detonate", "throw_id": tid},
+        util_dir=util_dir,
+    )
+
+    flight = util_dir / f"{ruc.clip_name_for_cameras('flight', tid)}.mp4"
+    detonate = util_dir / f"{ruc.clip_name_for_cameras('detonate', tid)}.mp4"
+    flight.write_bytes(b"x" * 1_000_001)
+    detonate.write_bytes(b"x" * 1_000_001)
+    assert ruc._needs_csdm_launch([entry]) is False
+
+    # Detonate shares the recorded flight sequence, so its standalone alone
+    # being absent still means no CSDM launch.
+    detonate.unlink()
+    assert ruc._needs_csdm_launch([entry]) is False
+
+    flight.unlink()
+    assert ruc._needs_csdm_launch([entry]) is True
 
 
 def test_pip_render_disables_input_overlay_burn():
@@ -104,12 +135,11 @@ def test_scan_reads_throw_poses_combined_clip(tmp_path: Path):
     assert result[tid] == clip.resolve()
 
 
-def test_scan_prefers_flight_only_over_combined_with_input_overlay(tmp_path: Path):
-    """PiP must read the clean flight standalone, never the burned-in one.
+def test_scan_prefers_expected_combined_clip(tmp_path: Path):
+    """Smoke PiP must include the detonate/showcase segment.
 
-    The combined flight+detonate deliverable has CS2UtilArchive's keyboard/
-    mouse input overlay burned onto the clip; the flight-only standalone does
-    not. When both exist the scan must pick the clean one.
+    PiP renders pass burn_input_overlay=False, so the combined deliverable is
+    keycap-free. The _cameras field names the clip the compositor expects.
     """
     youtube_dir = tmp_path / "youtube" / "test_run"
     video = youtube_dir / "video.mp4"
@@ -126,7 +156,7 @@ def test_scan_prefers_flight_only_over_combined_with_input_overlay(tmp_path: Pat
     flight = util_dir / f"{ruc.clip_name_for_cameras('flight', tid)}.mp4"
     combined.write_bytes(b"x" * 1_000_001)
     flight.write_bytes(b"x" * 1_000_001)
-    assert op._scan_utility_cams_clips(video)[tid] == flight.resolve()
+    assert op._scan_utility_cams_clips(video)[tid] == combined.resolve()
 
 
 def test_scan_empty_without_poses(tmp_path: Path):

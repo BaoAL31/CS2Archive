@@ -1,6 +1,7 @@
 """ffmpeg encode / segment / concat helpers for the overlay pipeline."""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -40,6 +41,32 @@ def _require_overlay_audio(path: Path) -> None:
 
 
 BATCH_STAMP_VERSION = 1  # bump when batch encode params change (forces re-encode)
+
+
+@functools.lru_cache(maxsize=1)
+def _filter_complex_script_supported() -> bool:
+    """Whether this ffmpeg accepts -filter_complex_script.
+
+    Arch's ffmpeg n9.1 build dropped the option. The graph can always be
+    inlined with -filter_complex; only the OS command-length limit makes the
+    file form preferable. Detect once instead of retrying a doomed encode
+    three times and misreporting it as a GPU kill.
+    """
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-h", "full"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "-filter_complex_script" in (r.stdout or "")
+
+
+def _inline_filter_script(fc_args: list[str]) -> list[str]:
+    """Convert a -filter_complex_script argument pair to -filter_complex."""
+    if len(fc_args) < 2 or fc_args[0] != "-filter_complex_script":
+        return fc_args
+    return ["-filter_complex", Path(fc_args[1]).read_text(encoding="utf-8")]
 
 
 def _batch_stamp(batch_path: Path, spec: dict) -> None:
@@ -222,15 +249,22 @@ def _ffmpeg_encode(
     map_label = out_label
     fc_out = list(fc_args)
     if fc_out and fc_out[0] == "-filter_complex" and len(fc_out) >= 2:
-        fc_out[1] = f"{fc_out[1].rstrip().rstrip(';')};{out_label}setsar=1[__sar1]"
+        fc_out[1] = (f"{fc_out[1].rstrip().rstrip(';')};{out_label}"
+                     f"setsar=1{encode.hw_upload()}[__sar1]")
         map_label = "[__sar1]"
     elif fc_out and fc_out[0] == "-filter_complex_script" and len(fc_out) >= 2:
         script = Path(fc_out[1])
         body = script.read_text(encoding="utf-8").rstrip().rstrip(";")
         script.write_text(
-            f"{body};{out_label}setsar=1[__sar1]\n", encoding="utf-8"
+            f"{body};{out_label}setsar=1{encode.hw_upload()}[__sar1]\n",
+            encoding="utf-8",
         )
         map_label = "[__sar1]"
+
+    # Some Linux ffmpeg builds (Arch n9.1) no longer expose
+    # -filter_complex_script. The graph itself is identical; inline its text.
+    if not _filter_complex_script_supported():
+        fc_out = _inline_filter_script(fc_out)
 
     cmd = ["ffmpeg", "-y"]
     if segment is not None:
@@ -239,7 +273,7 @@ def _ffmpeg_encode(
             cmd.extend(["-ss", f"{start_sec:.6f}"])
         duration_sec = max(0.0, end_sec - start_sec)
         cmd.extend(["-t", f"{duration_sec:.6f}"])
-    if hwaccel_decode:
+    if hwaccel_decode and encode.IS_WINDOWS:
         # The main input is decoded on the GPU so the graph's leading
         # ``scale_cuda`` (the deferred native->export upscale) runs in VRAM.
         # Frames are brought back with an explicit ``hwdownload,format=nv12``
@@ -282,14 +316,15 @@ def _ffmpeg_encode(
         # edge quality, drop toward CQ 18/35M; if graphics still shimmer, step
         # to CQ 14/80M.
         *encode.codec_args(encode.FINAL),
-        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        *encode.delivery_tags(encode.FINAL),
         "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         *audio_codec_args,
         "-movflags", "+faststart",
         "-g", "60", "-keyint_min", "60",
         "-f", "mp4", str(tmp_path),
     ])
-    _log(f"  [ffmpeg] nvenc preset p7 cq 15 maxrate 60M (final export -> uploaded verbatim)")
+    _log(f"  [ffmpeg] {' '.join(encode.codec_args(encode.FINAL))} "
+         f"(final export -> uploaded verbatim)")
     # Retry policy (repo rule: cap 3, each attempt logged, exhaustion is
     # terminal). The overlay graph is VRAM-heavy on this 4 GB laptop GPU and
     # ffmpeg can die mid-encode with rc=1 and NO stderr — a hard kill, not an

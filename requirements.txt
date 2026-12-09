@@ -24,3 +24,7 @@ nvidia-ml-py>=13.0
 # demos recorded after the CS2 update of 2026-11-11 (fixed8 fields), the same
 # breakage that needed the csda backport in tools/rebuild_csda_fixed8.sh.
 demoparser2>=0.42.2
+
+# Logistic fitting for the shared selection metrics (cs2archive/selection/fit.py)
+# and the Shorts social-sweep training (cs2archive/shorts/social/train.py).
+scikit-learn>=1.4

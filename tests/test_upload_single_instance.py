@@ -8,9 +8,13 @@ no single-instance lock; the listener works around that with a FACEIT-only spawn
 ledger) happily uploaded it again.
 """
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+
+# Fixed reference so the 14-day dedupe lookback cannot rot these tests with the calendar.
+_NOW = datetime(2026, 11, 2, tzinfo=timezone.utc)
 
 
 def _meta_dir(tmp_path: Path, *, video_name: str = "video.mp4") -> Path:
@@ -146,7 +150,7 @@ def test_duplicate_title_is_detected_case_and_space_insensitively():
 
     dup = duplicate_of_existing(
         [_item("abc", "YEKINDAR  (17-12) 1.97 Rating POV | Nemiga vs FURIA")],
-        "yekindar (17-12) 1.97 rating pov | nemiga vs furia")
+        "yekindar (17-12) 1.97 rating pov | nemiga vs furia", now=_NOW)
     assert dup and dup["video_id"] == "abc"
 
 
@@ -209,7 +213,7 @@ def test_rerendered_pov_is_still_a_duplicate_when_stats_changed():
         [_item("older", "YEKINDAR (17-12) 1.97 Rating POV | Nemiga vs FURIA "
                         "| Dust2 | PGL Masters Bucharest 2026")],
         "YEKINDAR (19-14) 1.62 Rating POV | Nemiga vs FURIA "
-        "| Dust2 | PGL Masters Bucharest 2026")
+        "| Dust2 | PGL Masters Bucharest 2026", now=_NOW)
     assert dup and dup["video_id"] == "older" and dup["exact_title"] is False
 
 
@@ -220,14 +224,14 @@ def test_faceit_elo_change_is_still_a_duplicate():
         [_item("f1", "PR (25-12) 4236 ELO vs ~3441 ELOs | Ancient "
                      "| FACEIT CS2 POV + VOICE COMMS")],
         "PR (25-12) 4260 ELO vs ~3502 ELOs | Ancient "
-        "| FACEIT CS2 POV + VOICE COMMS")
+        "| FACEIT CS2 POV + VOICE COMMS", now=_NOW)
     assert dup and dup["video_id"] == "f1"
 
 
 def test_exact_title_match_is_reported_as_exact():
     from cs2archive.upload.upload_youtube import duplicate_of_existing
 
-    dup = duplicate_of_existing([_item("abc", "Same Title")], "same  title")
+    dup = duplicate_of_existing([_item("abc", "Same Title")], "same  title", now=_NOW)
     assert dup and dup["exact_title"] is True
 
 

@@ -86,13 +86,15 @@ SEGOE_BOLD = Path("C:/Windows/Fonts/segoeuib.ttf")
 
 
 def _font(size: int, bold: bool = True):
-    cands = [SEGOE_BOLD, MONTSERRAT] if bold else [SEGOE]
+    # Bare filenames are resolved by Pillow against the platform's font dirs,
+    # so the same list works on Windows (Segoe) and Linux (DejaVu).
+    cands = ([str(SEGOE_BOLD), str(MONTSERRAT), "DejaVuSans-Bold.ttf"] if bold
+             else [str(SEGOE), "DejaVuSans.ttf", str(MONTSERRAT)])
     for p in cands:
-        if p.exists():
-            try:
-                return ImageFont.truetype(str(p), size)
-            except Exception:
-                pass
+        try:
+            return ImageFont.truetype(p, size)
+        except Exception:
+            continue
     return ImageFont.load_default()
 
 

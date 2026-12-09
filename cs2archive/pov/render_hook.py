@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -298,33 +299,40 @@ def render_hook(timeline_path: Path, width: int | None = None,
                     pass
         segments_dir.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        from cs2archive.pov.render_version_check import (  # noqa: E402
-            RenderVersionError,
-            assert_render_versions,
-            ensure_hlae_for_cs2,
-        )
-        if ensure_hlae_for_cs2() is None:
-            print("[PIPELINE_ERROR] {\"error\": true, \"step\": 5, \"step_name\": \"hook\", "
-                  "\"code\": \"RENDER_NO_HLAE_INSTALLED\", \"message\": \"No HLAE found under "
-                  "~/.csdm/hlae-versions — install one from "
-                  "https://github.com/advancedfx/advancedfx/releases\"}")
-            raise SystemExit(1)
-        try:
-            vers = assert_render_versions(demo_path)
-            print(
-                f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
-                f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+        # HLAE + the PE version gates are Windows-only: HLAE is a Windows injected
+        # hook and the gate reads FileVersion resources through version.dll. On the
+        # Arch/AMD box CSDM records natively ("CS" recording system), so there is
+        # nothing to pin and nothing to read.
+        if os.name == "nt":
+            from cs2archive.pov.render_version_check import (  # noqa: E402
+                RenderVersionError,
+                assert_render_versions,
+                ensure_hlae_for_cs2,
             )
-        except RenderVersionError as e:
-            payload = json.dumps({
-                "error": True,
-                "step": 5,
-                "step_name": "hook",
-                "code": e.code,
-                "message": e.message,
-            })
-            print(f"[PIPELINE_ERROR] {payload}")
-            raise SystemExit(1)
+            if ensure_hlae_for_cs2() is None:
+                print("[PIPELINE_ERROR] {\"error\": true, \"step\": 5, \"step_name\": \"hook\", "
+                      "\"code\": \"RENDER_NO_HLAE_INSTALLED\", \"message\": \"No HLAE found under "
+                      "~/.csdm/hlae-versions — install one from "
+                      "https://github.com/advancedfx/advancedfx/releases\"}")
+                raise SystemExit(1)
+            try:
+                vers = assert_render_versions(demo_path)
+                print(
+                    f"  [OK] versions demo={vers.get('demo')} cs2={vers.get('cs2')} "
+                    f"hlae={vers.get('hlae')} csdm={vers.get('csdm')}"
+                )
+            except RenderVersionError as e:
+                payload = json.dumps({
+                    "error": True,
+                    "step": 5,
+                    "step_name": "hook",
+                    "code": e.code,
+                    "message": e.message,
+                })
+                print(f"[PIPELINE_ERROR] {payload}")
+                raise SystemExit(1)
+        else:
+            print("  [hook] native CSDM capture (no HLAE on this host) — version gate skipped")
         # Write the game's render autoexec ourselves (crosshair + viewmodel +
         # rename + spec-lock, exactly like the POV render) instead of relying
         # on the leftover file from a previous render.
@@ -442,6 +450,12 @@ def main() -> int:
                     help="Encode segments with libx264 instead of h264_nvenc")
     args = ap.parse_args()
 
+    from cs2archive.render.capture_tmpfs import ensure_capture_tmpfs, tga_burst_bytes
+    # Hook chains are capped at 15s (hook_plan); at machine-max 1440p60
+    # that is a ~9.4GB TGA burst — comfortably inside the 32GB tmpfs.
+    ensure_capture_tmpfs(Path(settings.cs2_cfg_dir).parent,
+                         tga_burst_bytes(15, getattr(args, "width", None) or 2560,
+                                         getattr(args, "height", None) or 1440, 60))
     if not args.timeline.is_file():
         print(f"[ERR] timeline not found: {args.timeline}", file=sys.stderr)
         return 1

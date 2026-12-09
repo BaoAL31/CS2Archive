@@ -50,16 +50,29 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 from cs2archive.config import settings  # noqa: E402
-from cs2archive import encode
+from cs2archive import encode  # noqa: E402
+from cs2archive.csdm_segments import linux_video  # noqa: E402
 
 FFMPEG = settings.ffmpeg_exe
+
+# Capture encode for the intro card. Windows renders through HLAE + NVENC; the
+# Arch/AMD box renders through native CS2 + VAAPI, where `-cq` / `-profile:v` are
+# not encoder options at all (they belong to nvenc), so the flags are resolved
+# here instead of being typed into the csdm command line.
+if encode.IS_WINDOWS:
+    _CAPTURE_CODEC = "h264_nvenc"
+    _CAPTURE_CRF_ARGS = ["--ffmpeg-crf", "15"]
+    _CAPTURE_OUTPUT_PARAMS = "-cq 15 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1"
+else:
+    _CAPTURE_CODEC, _CAPTURE_OUTPUT_PARAMS = linux_video()
+    _CAPTURE_CRF_ARGS = []
 FFPROBE = settings.ffprobe_exe
 CSDM = settings.csdm_cmd
 # The POV render swaps the game's active autoexec.cfg to a render-specific one
 # (autoexec_render.cfg) holding the POV player's crosshair/viewmodel/voice + name
 # overrides, so the recorded footage matches the POV exactly. The intro footage
 # must use the SAME autoexec or it won't match the POV render.
-GAME_CFG = Path(r"D:\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg")
+GAME_CFG = Path(settings.cs2_cfg_dir)
 AUTOEXEC_MAIN = GAME_CFG / "autoexec.cfg"       # active cfg CS2 reads on startup
 AUTOEXEC_RENDER = GAME_CFG / "autoexec_render.cfg"  # pre-render render-crosshair template
 
@@ -134,10 +147,9 @@ def _native_resolution(steam_id: str,
     """Native capture resolution of the POV render.
 
     Prefers explicit --native-width/--native-height; otherwise the same
-    aspect-correct machine maximum the POV render uses (CR-17 — the pro's own
-    resolution is ignored, how tall we can capture at their aspect ratio is
-    what matters). The intro footage must render at this res to match the POV
-    render, which is then upscaled to the final video size.
+    resolution the POV render uses (``capture_res.capture_size_for_steam_id``,
+    i.e. the POV aspect ratio at this machine's maximum). The intro footage must
+    render at this res to match the POV render.
     """
     if w_override and h_override:
         return int(w_override), int(h_override)
@@ -222,13 +234,14 @@ def render_footage(demo: Path, steam_id: str, render_dir: Path,
             "--width", str(w),
             "--height", str(h),
             "--cfg", str(cfg_path.resolve()),
-            "--recording-system", "HLAE",
+            # HLAE is the Windows capture hook; the Linux CSDM drives native CS2
+            # with startmovie + FFmpeg (same split as render_pov).
+            "--recording-system", "HLAE" if encode.IS_WINDOWS else "CS",
             "--close-game-after-recording",
             "--ffmpeg-executable-path", FFMPEG,
-            "--ffmpeg-video-codec", "h264_nvenc",
-            "--ffmpeg-crf", "15",
-            "--ffmpeg-output-parameters="
-            "-cq 15 -preset p7 -profile:v high -pix_fmt yuv420p -level 5.1",
+            "--ffmpeg-video-codec", _CAPTURE_CODEC,
+            *_CAPTURE_CRF_ARGS,
+            f"--ffmpeg-output-parameters={_CAPTURE_OUTPUT_PARAMS}",
         ]
         overlap_s = (int(end_tick) - start_tick) / TICKRATE
         print(f"  [render] csdm {start}->{int(end_tick)} "
@@ -264,6 +277,9 @@ def build_intro_filter(
     left_rect: list[int],
     right_rect: list[int],
     fade_in: float = 0.0,
+    footage_size: tuple[int, int] | None = None,
+    layer_scale: float = 1.0,
+    layer_dy: int = 0,
 ) -> str:
     w, h, fps = final_res
     duration = max(0.1, float(seconds_before))
@@ -281,15 +297,29 @@ def build_intro_filter(
     eout = ease(f"(t-{out_start})/{pout}")
     xl = f"if(lt(t,{pin}),{x0l}*(1-({ein})),if(lt(t,{out_start}),0,{x0l}*({eout})))"
     xr = f"if(lt(t,{pin}),{x0r}*(1-({ein})),if(lt(t,{out_start}),0,{x0r}*({eout})))"
-    tail = f"[mid][right]overlay=x='{xr}':y=0:format=auto:eof_action=pass:shortest=1"
+    tail = (f"[mid][right]overlay=x='{xr}':y={layer_dy}:format=auto:"
+            f"eof_action=pass:shortest=1")
     if fade_in > 0:
         tail += f",fade=t=in:st=0:d={fade_in:g}"
+    # The footage is already at the canvas size in the normal case (the
+    # delivered video IS the capture size), so an identity spline resize is
+    # skipped rather than spending a resample on every frame.
+    if footage_size and tuple(int(v) for v in footage_size) != (w, h):
+        base = f"[0:v]scale={w}:{h}:flags=spline,setsar=1,fps={round(fps)}[base];"
+    else:
+        base = f"[0:v]setsar=1,fps={round(fps)}[base];"
+    # Card panes are authored at a fixed design size; fit them DOWN to the
+    # canvas (never up) and centre vertically, so a smaller/narrower delivered
+    # video still lines the panes up instead of overflowing the frame.
+    pane_fit = ""
+    if abs(layer_scale - 1.0) > 1e-6:
+        pane_fit = f"scale=iw*{layer_scale:.6f}:ih*{layer_scale:.6f}:flags=lanczos,"
     return (
-        f"[0:v]scale={w}:{h}:flags=spline,setsar=1,fps={round(fps)}[base];"
-        f"[1:v]format=rgba[left];"
-        f"[2:v]format=rgba[right];"
-        f"[base][left]overlay=x='{xl}':y=0:format=auto:eof_action=pass[mid];"
-        f"{tail},format=nv12[v]"
+        base
+        + f"[1:v]{pane_fit}format=rgba[left];"
+        f"[2:v]{pane_fit}format=rgba[right];"
+        f"[base][left]overlay=x='{xl}':y={layer_dy}:format=auto:eof_action=pass[mid];"
+        f"{tail},format=nv12{encode.hw_upload()}[v]"
     )
 
 
@@ -476,11 +506,22 @@ def compose_intro(footage: Path, intro: Path, out: Path,
         )
     details = json.loads(details_path.read_text(encoding="utf-8"))
     w, h, fps = final_res
+    # The card is authored at a fixed design size (recorded in
+    # intro_details.json). The delivered canvas is the capture size now, so a
+    # narrower video must fit the panes down instead of overflowing them.
+    design_w, design_h = (list(details.get("intro_size") or [w, h]) + [w, h])[:2]
+    fit = min(1.0, float(w) / float(design_w or w))
+    left_rect = [int(round(v * fit)) for v in details["left_rect"]]
+    right_rect = [int(round(v * fit)) for v in details["right_rect"]]
+    layer_dy = max(0, int(round((h - design_h * fit) / 2.0)))
     tmp = out.with_name(out.name + ".part")
     fc = build_intro_filter(
         final_res, cut_sec, pop_in, pop_out,
-        details["left_rect"], details["right_rect"],
+        left_rect, right_rect,
         fade_in=fade_in,
+        footage_size=(int(native_res[0]), int(native_res[1])),
+        layer_scale=fit,
+        layer_dy=layer_dy,
     )
     # The head fade-in completes the hook's dip-to-black: hook tail fades out,
     # hard cut on black, intro head fades back in.
@@ -498,7 +539,7 @@ def compose_intro(footage: Path, intro: Path, out: Path,
         "-filter_complex", fc,
         "-map", "[v]", *audio_map,
         *encode.codec_args(encode.FINAL),
-        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        *encode.delivery_tags(encode.FINAL),
         "-color_range", "tv", "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",

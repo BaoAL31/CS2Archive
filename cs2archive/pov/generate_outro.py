@@ -21,6 +21,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from cs2archive import encode
 from cs2archive.config import settings
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -113,20 +114,18 @@ def main() -> None:
         img.save(frame_path)
 
         print(f"  Encoding {DURATION}s silent outro to {out_path.name}...", end=" ", flush=True)
-        # NVENC, same params as the overlay final export (overlay_encode.py):
-        # the pipeline appends this clip via stream-copy concat, so codec /
-        # pix_fmt / profile / GOP must match the main video. libx264 here
-        # was slower AND a concat-mismatch risk.
+        # Same profile as the overlay final export (encode.FINAL): the pipeline
+        # appends this clip via stream-copy concat, so codec / pix_fmt / profile /
+        # GOP must match the main video. libx264 here was slower AND a
+        # concat-mismatch risk — and since delivery is AV1 on a VAAPI host, this
+        # card has to go through the same encoder selection.
         r = subprocess.run(
             [FFMPEG, "-y", "-loop", "1", "-i", str(frame_path),
-             "-c:v", "h264_nvenc", "-t", str(DURATION),
+             "-t", str(DURATION),
              "-r", str(fps),
-             "-pix_fmt", "yuv420p",
-             "-profile:v", "high",
-             "-level", "5.1",
-             "-vf", f"scale={w}:{h}",
-             "-preset", "p7", "-b:v", "0", "-cq", "15",
-             "-maxrate", "60M", "-bufsize", "120M",
+             "-vf", f"scale={w}:{h}{encode.hw_upload()}",
+             *encode.codec_args(encode.FINAL),
+             *encode.delivery_tags(encode.FINAL),
              "-color_range", "tv", "-colorspace", "bt709",
              "-color_primaries", "bt709", "-color_trc", "bt709",
              "-g", "60", "-keyint_min", "60",

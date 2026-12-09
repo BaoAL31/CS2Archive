@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
 import shutil
 import sys
@@ -139,7 +140,15 @@ def read_demo_patch(demo_path: Path) -> str:
 
 
 def read_pe_version(exe: Path) -> tuple[int, ...]:
-    """Return (major, minor, build, revision) from a Windows PE FileVersion."""
+    """Return (major, minor, build, revision) from a Windows PE FileVersion.
+
+    PE version resources are read through Windows' ``version.dll``. On POSIX
+    there is no such DLL (and HLAE/CSDM are Windows exes), so raise instead of
+    dereferencing ``ctypes.windll``; every caller already treats a failed read
+    as an unknown version and reports a structured gate error, not a crash.
+    """
+    if os.name != "nt":
+        raise OSError(f"PE version reads are Windows-only: {exe}")
     path = str(exe)
     size = ctypes.windll.version.GetFileVersionInfoSizeW(path, None)
     if not size:

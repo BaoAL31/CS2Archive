@@ -10,9 +10,10 @@ from pathlib import Path
 
 
 import cs2archive.pov.concat_rounds as concat_rounds
+from cs2archive.config import settings
 
-FFMPEG = r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe"
-FFPROBE_LINK = r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffprobe.exe"
+FFMPEG = settings.ffmpeg_exe
+FFPROBE_LINK = settings.ffprobe_exe
 
 
 def _make_fake_round(folder: Path, name: str) -> Path:

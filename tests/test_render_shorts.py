@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cs2archive.config import settings
 from cs2archive.shorts.render_shorts import (
     render_shorts,
     _build_csdm_config,
@@ -26,6 +28,26 @@ from cs2archive.shorts.render_shorts import (
 # ------------------------------------------------------------
 # helpers
 # ------------------------------------------------------------
+
+def _ffmpeg_or_skip() -> str:
+    """The configured ffmpeg if present, else one from PATH, else skip."""
+    if Path(settings.ffmpeg_exe).exists():
+        return settings.ffmpeg_exe
+    found = shutil.which("ffmpeg")
+    if not found:
+        pytest.skip("ffmpeg not found")
+    return found
+
+
+class _FakeRoster:
+    def to_dict(self, orient: str = "records") -> list[dict]:
+        return [{"steamid": "123", "name": "TestPlayer"}]
+
+
+def _fake_demo_parser() -> MagicMock:
+    """A demoparser2.DemoParser stand-in; parsing an empty file panics in the real one."""
+    return MagicMock(parse_player_info=MagicMock(return_value=_FakeRoster()))
+
 
 def _fake_ffprobe_duration(*_args, **_kwargs) -> "subprocess.CompletedProcess":
     r = MagicMock(spec=subprocess.CompletedProcess)
@@ -58,7 +80,8 @@ def test_csdm_config_structure(tmp_path):
     out_dir = tmp_path / "renders" / "test"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with patch("cs2archive.shorts.render_shorts._get_player_crosshair_cvars", return_value=[]):
+    with patch("cs2archive.shorts.render_shorts._get_player_crosshair_cvars", return_value=[]), \
+         patch("demoparser2.DemoParser", return_value=_fake_demo_parser()):
         config = _build_csdm_config(shorts, demo, out_dir)
 
     assert "demoPath" in config
@@ -101,7 +124,8 @@ def test_csdm_subprocess_called(tmp_path):
          patch("cs2archive.shorts.render_shorts._composite_9x16") as mock_composite, \
          patch("cs2archive.pov.render_pov._write_render_autoexec"), \
          patch("cs2archive.faceit.intro_prepend._swap_autoexec"), \
-         patch("cs2archive.faceit.intro_prepend._restore_autoexec"):
+         patch("cs2archive.faceit.intro_prepend._restore_autoexec"), \
+         patch("demoparser2.DemoParser", return_value=_fake_demo_parser()):
         try:
             render_shorts(timeline_path, batch_size=0)
         except RuntimeError:
@@ -118,16 +142,7 @@ def test_output_resolution_1080x1920(tmp_path, monkeypatch):
     """Given a source, composite produces 1080x1920 output."""
     from cs2archive.shorts.render_shorts import _render_kill_feed_pip
 
-    ffmpeg = None
-    for p in [
-        r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
-        r"C:\ffmpeg\bin\ffmpeg.exe",
-    ]:
-        if Path(p).exists():
-            ffmpeg = p
-            break
-    if not ffmpeg:
-        pytest.skip("ffmpeg not found")
+    ffmpeg = _ffmpeg_or_skip()
 
     src = tmp_path / "src.mp4"
     dst = tmp_path / "short_test.mp4"
@@ -155,15 +170,7 @@ def test_output_has_duration(tmp_path, monkeypatch):
     """Output has non-zero duration."""
     from cs2archive.shorts.render_shorts import _render_kill_feed_pip
 
-    ffmpeg = None
-    for p in [
-        r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
-    ]:
-        if Path(p).exists():
-            ffmpeg = p
-            break
-    if not ffmpeg:
-        pytest.skip("ffmpeg not found")
+    ffmpeg = _ffmpeg_or_skip()
 
     src = tmp_path / "src_colorbars.mp4"
     dst = tmp_path / "short_dur.mp4"
@@ -183,11 +190,13 @@ def test_output_has_duration(tmp_path, monkeypatch):
 
 
 def test_scale_is_accepted_kwarg():
-    """scale=1.0 (default) and scale=1.5 both pass through the function signature."""
+    """scale defaults to 1.0 — fit the frame, never enlarge the crop."""
     import inspect
     sig = inspect.signature(_composite_9x16)
     assert "scale" in sig.parameters
-    assert sig.parameters["scale"].default == 2.0
+    # 1.0 fits the whole frame inside the canvas (downscale only). A larger value
+    # is an opt-in zoom-crop, which enlarges the crop — no longer the default.
+    assert sig.parameters["scale"].default == 1.0
     anno = sig.parameters["scale"].annotation
     assert anno in (float, "float")
 

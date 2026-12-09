@@ -8,8 +8,16 @@ asserts on an UNKNOWN reading is guarding that distinction.
 
 from __future__ import annotations
 
+import sys
+
+import pytest
+
 import cs2archive.render.hook_aware as hook_aware
 from cs2archive.render.hook_aware import ProcessQuery, UNKNOWN
+
+_windows_only = pytest.mark.skipif(
+    sys.platform != "win32", reason="exercises the Windows tasklist parser"
+)
 
 
 def _q(*pids: int) -> ProcessQuery:
@@ -45,6 +53,7 @@ def test_kill_unhooked_leaves_the_hooked_cs2_alone(monkeypatch):
 
 # --- CR-10: UNKNOWN must never be treated as absent ---------------------------------------------
 
+@_windows_only
 def test_query_process_unknown_on_tasklist_failure(monkeypatch):
     """A failed tasklist yields known=False — never a confident empty set."""
     def boom(*a, **k):
@@ -59,6 +68,7 @@ def test_query_process_unknown_on_tasklist_failure(monkeypatch):
     assert q.absent is False          # the whole point: unknown is not absent
 
 
+@_windows_only
 def test_query_process_unknown_on_nonzero_exit(monkeypatch):
     class R:
         returncode = 1
@@ -68,6 +78,7 @@ def test_query_process_unknown_on_nonzero_exit(monkeypatch):
     assert hook_aware._query_process("cs2.exe", attempts=1, backoff=0).known is False
 
 
+@_windows_only
 def test_query_process_parses_pids(monkeypatch):
     class R:
         returncode = 0

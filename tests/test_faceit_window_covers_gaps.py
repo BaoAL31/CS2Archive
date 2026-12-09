@@ -121,11 +121,17 @@ def test_scrape_anchor_is_passed_through(monkeypatch):
     monkeypatch.setattr(daemon, "discover_faceit_tracks", fake_discover)
     monkeypatch.setattr(daemon, "download_and_backlog", lambda *a: asyncio.sleep(0))
 
+    # Anchor 51.5h in the past so the expected lookback (int(51.5) + 1 = 52)
+    # does not rot with the calendar.
+    import datetime as _dt
+
+    anchor = _dt.datetime.now() - _dt.timedelta(hours=51, minutes=30)
+
     class FakeState:
         def __init__(self):
             self.data = {
-                "daily": {"day": "2026-11-18", "completed": [],
-                          "faceit_last_scrape": "2026-11-18T13:00:34",
+                "daily": {"day": anchor.date().isoformat(), "completed": [],
+                          "faceit_last_scrape": anchor.isoformat(timespec="seconds"),
                           "faceit_queued": [], "faceit_upload_spawns": {}},
                 "queue": [], "matches": {},
             }

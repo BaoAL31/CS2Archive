@@ -21,6 +21,7 @@ Tuned 2026-09-11 on kensizor (bad) vs control/recam renders (good).
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import subprocess
@@ -44,6 +45,7 @@ SMOKE_SAT = 0.05
 WEAPON_PASS_RATE_MIN = 0.4
 FROZEN_SHARE_MAX = 0.5
 MIN_SAMPLES = 5
+FRAME_GRAB_WORKERS = 6
 DEATH_GRACE_S = 2.0
 
 
@@ -124,9 +126,21 @@ def verify_round_clip(video: Path, start_tick: int, end_tick: int,
     motion_pairs = 0
     prev: Path | None = None
     with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        # Frame grabs are the whole cost (one ffmpeg seek each into a ~200MB
+        # clip, ~0.9s at 1440p). They are independent, so fetch them
+        # concurrently and keep the feature/motion pass strictly in order —
+        # the verdict must not depend on completion order.
+        paths = {i: tmpdir / f"s{i:03d}.png" for i in range(len(times))}
+        with ThreadPoolExecutor(max_workers=FRAME_GRAB_WORKERS) as pool:
+            grabbed = dict(zip(
+                paths,
+                pool.map(lambda i: _grab_frame(video, times[i], paths[i]),
+                         range(len(times))),
+            ))
         for i, sec in enumerate(times):
-            out = Path(tmp) / f"s{i:03d}.png"
-            if not _grab_frame(video, sec, out):
+            out = paths[i]
+            if not grabbed.get(i):
                 continue
             edge, bright, sat, _std = _frame_features(out)
             if bright >= FLASH_BRIGHT or bright <= SCOPE_DARK or sat <= SMOKE_SAT:

@@ -239,10 +239,19 @@ def test_cloudflare_rows_are_not_done(tmp_path: Path):
 def test_listener_lock_blocks_harvest(tmp_path: Path):
     lock = tmp_path / "hltv.json.lock"
     lock.write_bytes(b"x")
-    import msvcrt
+    import os
+
+    def _lock(fd: int, *, acquire: bool) -> None:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN)
+
     with lock.open("a+b") as handle:
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        _lock(handle.fileno(), acquire=True)
         try:
             assert listener_holds_cloak(lock) is True
         finally:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            _lock(handle.fileno(), acquire=False)

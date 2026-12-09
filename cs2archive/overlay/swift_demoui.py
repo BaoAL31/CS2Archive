@@ -23,6 +23,8 @@ import urllib.request
 import zipfile
 import zlib
 
+from cs2archive.config import settings
+
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "0.1.6"
 PACKAGE = ROOT / ".cache/swift-demoui/package" / f"SwiftDemoUIPro-v{VERSION}"
@@ -31,9 +33,58 @@ JS_SHA256 = "51eaef443a5c485d0dc37fc123e9a7030eced8d8dd105ae7a26883c0f98d6071"
 INDEXER_SHA256 = "59b1f8146c0995174ab83911dd4761c98cc3de09b3f92ec68fa569e89a3167a2"
 MENU_SHA256 = "e0146b922e7a6d9a96452d74ad12b09b94100a7e5bc414d7424de48947a59d3b"
 JOURNAL = ".cs2archive-swift-session.json"
-MOUNT = "overrides/cs2archive_swift"
-PROFILE = "swift-demoui-0.1.6-archive-2"
+# Upstream launcher names (Cs2Manager.cpp): the engine mounts these exact VPK
+# files via two `Game` SearchPaths above the stock `Game csgo`. We reuse the
+# names so a stranded upstream session is detected, not duplicated.
+MENU_VPK = "overrides/swift_demo_menu_override.vpk"
+SESSION_VPK = "overrides/swift_demo_voice_session.vpk"
+LEGACY_MOUNT = "overrides/cs2archive_swift"  # pre-archive-4 dir mount, cleaned up
+PROFILE = "swift-demoui-0.1.6-archive-8"
 HUD_MARKER = "voice_indicators.json"
+# Proton owns a private Wine prefix here; Swift's tools are win64-only, so a
+# Linux render has no native loader for them (direct exec dies with EACCES).
+WINE_PREFIX = Path.home() / ".local/share/cs2archive/swift-wine"
+
+
+def _steam_root() -> Path | None:
+    for parent in settings.cs2_cfg_dir.parents:
+        if parent.name == "steamapps":
+            return parent.parent
+    return None
+
+
+def _windows_argv(*args: object) -> tuple[list[str], dict[str, str] | None]:
+    """argv (+ env) that run a win64 Swift binary when the host cannot.
+
+    Swift DemoUI Pro ships win64-only tools: the voice indexer and the
+    Panorama compiler. On Linux they must go through Wine, and Proton's
+    bundled Wine is the one copy guaranteed to exist on a CS2 machine. A
+    missing launcher is a hard error — a render that silently skips the
+    speaker HUD is exactly the failure this code exists to prevent.
+    """
+    if os.name == "nt":
+        return [str(a) for a in args], None
+    override = os.environ.get("CS2ARCHIVE_PROTON")
+    proton = Path(override) if override else None
+    if proton is None:
+        root = _steam_root()
+        candidates = sorted((root / "steamapps/common").glob("Proton*/proton")) if root else []
+        if not candidates:
+            raise RuntimeError(
+                "Swift's win64 indexer needs Wine. Install Proton (or Wine), or point "
+                "CS2ARCHIVE_PROTON at a proton launcher."
+            )
+        proton = candidates[-1]
+    root = _steam_root()
+    if root is None:
+        raise RuntimeError("Cannot locate the Steam root to run Swift's win64 indexer")
+    env = {
+        **os.environ,
+        "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(root),
+        "STEAM_COMPAT_DATA_PATH": str(WINE_PREFIX),
+        "WINEDEBUG": "-all",
+    }
+    return [str(proton), "run", *map(str, args)], env
 
 
 def _sha(data: bytes) -> str:
@@ -76,10 +127,12 @@ def install() -> None:
 
 
 def patch_runtime(source: str, allowed_steamids: list[str], names: dict[str, str],
-                  *, native: bool = True) -> str:
+                  *, native: bool = False) -> str:
     """Adapt pinned upstream code, refusing to guess if upstream changes.
 
-    ``native=True`` (canonical) restyles speaker rows to the in-game HUD.
+    ``native=False`` (canonical) keeps Swift DemoUI's own speaker-row format.
+    ``native=True`` restyles the rows into the plain in-game HUD — rejected
+    look, kept only so cached native-profile footage stays identifiable.
     """
     if not allowed_steamids or any(not str(sid).isdigit() for sid in allowed_steamids):
         raise ValueError("A nonempty POV-team SteamID list is required")
@@ -89,6 +142,25 @@ def patch_runtime(source: str, allowed_steamids: list[str], names: dict[str, str
         "native": bool(native),
     }, ensure_ascii=True)
     source = "var CS2ArchiveVoice = " + config + ";\n" + source
+    if os.environ.get("CS2ARCHIVE_SWIFT_PROBE") == "1":
+        # Objective load probe: if this script executes at all, an unmissable
+        # green box paints top-left. Pixel-checkable — never trust eyeballed
+        # "I can see the rows" claims again (2026-12-03: every prior visual
+        # "verification" of this HUD was false).
+        source += """
+$.Schedule(1.0, function () {
+    try {
+        var probe = $.CreatePanel('Panel', $.GetContextPanel(), 'CS2ArchiveProbe');
+        if (probe) {
+            probe.style.x = '60px'; probe.style.y = '60px';
+            probe.style.width = '420px'; probe.style.height = '80px';
+            probe.style.backgroundColor = '#00ff00';
+            var label = $.CreatePanel('Label', probe, 'CS2ArchiveProbeLabel');
+            if (label) { label.text = 'SWIFT SCRIPT LOADED'; label.style.fontSize = '36px'; label.style.color = '#000000'; }
+        }
+    } catch (e) {}
+});
+"""
     replacements = {
         "function _RunMaskCommands(low, high, status) {":
             "function _RunMaskCommands(low, high, status) { return; // CS2Archive owns audio.\n",
@@ -128,6 +200,14 @@ def patch_runtime(source: str, allowed_steamids: list[str], names: dict[str, str
 		if (name) {
 			name.style.fontSize = "18px";
 			name.style.fontWeight = "bold";
+			// The stock class pins the label box at 28px and Panorama draws
+			// Label text from the box TOP, so a centered box still renders
+			// the text ~4px high next to the icon. Let the box hug the text
+			// line (the class's vertical-align: center then centers it) and
+			// nudge by the font's remaining ascent bias (measured: text
+			// center 1.1px high at 1080p vs the speaker icon center).
+			name.style.height = "fit-children";
+			name.style.marginTop = "1px";
 			name.style.color = player.team === "TERRORIST" ? "#E4AE39" : "#B8D4E8";
 			name.style.textShadow = "1px 1px 0px 2.0 #000000ff";
 		}
@@ -147,8 +227,35 @@ def patch_runtime(source: str, allowed_steamids: list[str], names: dict[str, str
     return source
 
 
+def _vjs_resource(source: bytes) -> bytes:
+    """Wrap raw Panorama JavaScript in a vjs_c resource (upstream compile-vjs).
+
+    Byte-for-byte port of Swift's Rust sidecar (build_panorama_vjs_resource):
+    a Source 2 vjs [Version 4] resource header, an empty RED2 block, and the
+    UTF-8 JavaScript in DATA. Panorama executes the raw JS — no resource
+    compiler is needed, which is what lets us override the runtime from a
+    plain VPK on Linux.
+    """
+    source = source.removeprefix(b"\xef\xbb\xbf").strip(b" \t\n\r\x0b\x0c")
+    resource = bytearray()
+    resource += struct.pack("<IIII", 0, 0x0004_000C, 8, 2)  # size patched below
+    resource += b"RED2" + struct.pack("<II", 28, 0)
+    resource += b"DATA" + struct.pack("<II", 16, len(source))
+    resource += b"\0" * (48 - len(resource))
+    resource += source
+    struct.pack_into("<I", resource, 0, len(resource))
+    return bytes(resource)
+
+
 def write_vpk(resources: dict[str, bytes]) -> bytes:
-    """Write a small inline VPK v1 with CRCs (compiled resources, no archives)."""
+    """Write an inline VPK v1 dir with CRCs (compiled resources, no archives).
+
+    v1 with the 12-byte header is exactly what Swift's voice-indexer emits
+    for the session VPK and what upstream's launcher mounts on the live
+    engine build — the same writer built this repo's session VPK since the
+    first integration; only the (wrong, 28-byte) v2 header experiment was
+    new, and v1 is the format with upstream evidence behind it.
+    """
     groups: dict[str, dict[str, list[tuple[str, bytes]]]] = {}
     for name, data in sorted(resources.items()):
         path = Path(name)
@@ -167,7 +274,7 @@ def write_vpk(resources: dict[str, bytes]) -> bytes:
             string("")
         string("")
     string("")
-    return struct.pack("<III", 0x55aa1234, 1, len(tree)) + tree + payload
+    return struct.pack("<III", 0x55aa1234, 1, len(tree)) + bytes(tree) + bytes(payload)
 
 
 def read_vpk(data: bytes) -> dict[str, bytes]:
@@ -204,11 +311,14 @@ def read_vpk(data: bytes) -> dict[str, bytes]:
 
 
 def capture_profile(native: bool) -> str:
+    """Footage identity. ``native`` (the shipped in-game restyle) is the
+    bare profile; Swift's own demo-UI row format — the look the user
+    rejected for renders — keeps the ``-chrome`` suffix."""
     return PROFILE if native else PROFILE + "-chrome"
 
 
 def prepare(demo: Path, steam_id: str, output: Path, names: dict[str, str] | None = None,
-            *, native: bool = True) -> tuple[Path, Path]:
+            *, native: bool = False) -> tuple[Path, Path]:
     """Build per-demo data plus an adapted runtime, without touching CS2."""
     source = PACKAGE / "swift_demo_voice.js"
     indexer = PACKAGE / "swift-demo-voice-indexer.exe"
@@ -238,7 +348,8 @@ def prepare(demo: Path, steam_id: str, output: Path, names: dict[str, str] | Non
         if saved.get("identity") == identity and saved.get("sha256") == _sha(session.read_bytes()):
             return menu, session
     def run(*args):
-        result = subprocess.run([str(indexer), *map(str, args)], capture_output=True, text=True, timeout=600)
+        argv, env = _windows_argv(indexer, *args)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env)
         if result.returncode:
             raise RuntimeError(f"Swift indexer failed: {result.stderr[-2000:]}")
         print(result.stdout.strip())
@@ -248,9 +359,7 @@ def prepare(demo: Path, steam_id: str, output: Path, names: dict[str, str] | Non
     runtime = work / "swift_demo_voice.js"
     runtime.write_text(patch_runtime(source.read_text(encoding="utf-8"), allowed, names or {},
                                     native=native), encoding="utf-8")
-    compiled = runtime.with_suffix(".vjs_c")
-    run("compile-vjs", runtime.resolve(), compiled.resolve())
-    resources["panorama/scripts/hud/swift_demo_voice.vjs_c"] = compiled.read_bytes()
+    resources["panorama/scripts/hud/swift_demo_voice.vjs_c"] = _vjs_resource(runtime.read_bytes())
     packed = write_vpk(resources)
     if read_vpk(packed) != resources:
         raise RuntimeError("Swift session VPK verification failed")
@@ -260,17 +369,32 @@ def prepare(demo: Path, steam_id: str, output: Path, names: dict[str, str] | Non
 
 
 def _mounted_gameinfo(original: bytes) -> bytes:
-    # Preserve all existing bytes, comments, line endings and other SearchPaths.
+    """Insert upstream's two VPK-file SearchPaths above the base ``Game csgo``.
+
+    This is byte-compatible with Swift's own launcher (Cs2Manager::
+    addOverrideSearchPath): the session VPK line goes above the menu VPK
+    line, both above the stock ``Game csgo``, so the session overrides the
+    runtime inside the menu VPK while stock pak01 content still loses to
+    both. A VPK *file* entry is not a writable directory, so the engine's
+    write root stays stock csgo — startmovie output lands in csgo/movie and
+    the symlink/writable-root hacks of the old dir mount are gone.
+    Use a SPACE after ``Game``: CSDM's Linux plugin installer does a naive
+    replace("Game\\tcsgo", "Game\\tcsgo/csdm\\nGame\\tcsgo"); our tabbed
+    entries with a csgo prefix are at risk, spaced lines are immune.
+    """
     pattern = rb"(?m)^([ \t]*)Game[ \t]+csgo[ \t]*(?://[^\r\n]*)?\r?$"
-    match = re.search(pattern, original)
-    if not match or len(re.findall(pattern, original)) != 1:
+    matches = re.findall(pattern, original)
+    if not matches:
         raise RuntimeError("Cannot identify the base Game csgo SearchPath; refusing to modify gameinfo.gi")
-    if b"cs2archive_swift" in original or b"swift_demo_menu_override" in original:
+    if len(matches) != 1:
+        raise RuntimeError("Multiple base Game csgo SearchPaths; refusing to modify gameinfo.gi")
+    if b"swift_demo_menu_override" in original or b"swift_demo_voice_session" in original:
         raise RuntimeError("A Swift mount is already active; restore that session first")
     newline = b"\r\n" if b"\r\n" in original else b"\n"
-    indent = match.group(1)
-    added = b"".join(indent + b"Game\tcsgo/" + MOUNT.encode() + b"/" + f + newline
-                     for f in (b"session.vpk", b"menu.vpk"))
+    indent = re.search(pattern, original).group(1)
+    added = (indent + b"Game csgo/" + SESSION_VPK.encode() + newline
+             + indent + b"Game csgo/" + MENU_VPK.encode() + newline)
+    match = re.search(pattern, original)
     return original[:match.start()] + added + original[match.start():]
 
 
@@ -292,6 +416,11 @@ def restore(csgo: Path) -> None:
     """Restore only our recorded session; refuse to overwrite concurrent edits."""
     journal = csgo / JOURNAL
     if not journal.exists():
+        # No journal: nothing recorded about gameinfo.gi — but OUR mount
+        # files (and only those) are still safe to reclaim, otherwise a run
+        # that died between unlinking the journal and rmdiring the mount
+        # leaves a directory that crashes the next mount (FileExistsError).
+        _remove_mount_files(csgo)
         return
     state = json.loads(journal.read_text(encoding="utf-8"))
     gameinfo = csgo / "gameinfo.gi"
@@ -300,13 +429,22 @@ def restore(csgo: Path) -> None:
     if current != original and _sha(current) != state["mounted_sha256"]:
         raise RuntimeError(f"gameinfo.gi changed during render. Preserve {journal} and restore manually")
     _atomic_write(gameinfo, original)
-    for name in ("session.vpk", "menu.vpk"):
-        (csgo / MOUNT / name).unlink(missing_ok=True)
-    try:
-        (csgo / MOUNT).rmdir()
-    except OSError:
-        pass
+    _remove_mount_files(csgo)
     journal.unlink()
+
+
+def _remove_mount_files(csgo: Path) -> None:
+    """Reclaim our two override VPKs plus any pre-archive-4 mount dir.
+
+    ``overrides/`` itself is stock (other content may live there), so only
+    the two files upstream's launcher owns are removed, plus the legacy
+    ``cs2archive_swift`` dir mount from the abandoned dir-SearchPath era —
+    the engine also wrote startmovie output and ServerConfig.vdf into that
+    one while it was the first writable root.
+    """
+    for name in (MENU_VPK, SESSION_VPK):
+        (csgo / name).unlink(missing_ok=True)
+    shutil.rmtree(csgo / LEGACY_MOUNT, ignore_errors=True)
 
 
 def _live_render_processes() -> list[str]:
@@ -360,7 +498,7 @@ def mounted_hud(csgo: Path, menu: Path, session: Path):
         original = gameinfo.read_bytes()
         mounted = _mounted_gameinfo(original)
     journal = csgo / JOURNAL
-    if journal.exists() or (csgo / MOUNT).exists():
+    if journal.exists() or (csgo / MENU_VPK).exists() or (csgo / LEGACY_MOUNT).exists():
         if _live_render_processes():
             raise RuntimeError("Swift render session already active; use --restore after its CS2 session exits")
         print("  [swift] stranded session files found (no live renderer) — restoring, then mounting")
@@ -374,10 +512,22 @@ def mounted_hud(csgo: Path, menu: Path, session: Path):
     except FileExistsError as exc:
         raise RuntimeError("Swift render session already active; restore before continuing") from exc
     try:
-        (csgo / MOUNT).mkdir(parents=True)
-        shutil.copy2(menu, csgo / MOUNT / "menu.vpk")
-        shutil.copy2(session, csgo / MOUNT / "session.vpk")
+        overrides = csgo / "overrides"
+        overrides.mkdir(exist_ok=True)
+        # Upstream's exact layout: the shipped menu VPK verbatim (layout,
+        # styles, compiled runtime, fallback voice data, its localization
+        # subset) plus our session VPK above it (generated voice data +
+        # adapted runtime). No merging, no pak01_dir, no write-root symlinks:
+        # VPK-file SearchPaths are not writable directories, so startmovie
+        # keeps writing to stock csgo/movie exactly where CSDM looks.
+        _atomic_write(csgo / MENU_VPK, menu.read_bytes())
+        _atomic_write(csgo / SESSION_VPK, session.read_bytes())
         _atomic_write(gameinfo, mounted)
+        print(
+            f"  [swift] mounted {MENU_VPK} + {SESSION_VPK} "
+            f"(upstream Game-vpk SearchPaths above Game csgo; space-sep to dodge CSDM clobber)",
+            flush=True,
+        )
         yield
     finally:
         restore(csgo)

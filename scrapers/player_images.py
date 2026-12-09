@@ -232,93 +232,66 @@ async def _save_avatar_bytes(raw: bytes, png_path: Path) -> bool:
 
 
 class CloakAvatarFetcher:
-    """Fetches HLTV player avatars using CloakBrowser to bypass Cloudflare."""
+    """HLTV avatars through the shared ``web`` browser (agent-web).
+
+    Kept under its historical name because callers and the generated avatar
+    worker reference it. The Cloudflare-safe browser is now agent-web's
+    persistent Chromium instead of CloakBrowser: the same session that scrapes
+    the match page also serves the signed bodyshot URL, so no separate stealth
+    stack is needed.
+    """
 
     def __init__(self, headless: bool = False):
-        self._ctx = None
         self._headless = headless
 
     def __enter__(self):
-        from cloakbrowser import launch_persistent_context
+        from scrapers import webcli
 
-        CLOAK_PROFILE.mkdir(parents=True, exist_ok=True)
-        self._ctx = launch_persistent_context(
-            str(CLOAK_PROFILE.resolve()),
-            headless=self._headless,
-            viewport={"width": 1920, "height": 1080},
-            humanize=True,
-            channel="chrome",
-        )
+        webcli.ensure_headed()
         return self
 
     def __exit__(self, *exc):
-        try:
-            if self._ctx:
-                self._ctx.close()
-        except Exception:
-            pass
-
-    @property
-    def ctx(self):
-        if self._ctx is None:
-            raise RuntimeError("CloakAvatarFetcher not entered as context manager")
-        return self._ctx
-
-    def _new_page(self):
-        return self.ctx.new_page()
+        return False
 
     def fetch_profile_bodyshot(self, player_url: str) -> bytes | None:
-        """Profile-header bodyshot — navigates to player page, picks bodyshot img, fetches CDN."""
-        page = self._new_page()
+        """Profile-header bodyshot: read the signed CDN URL, then fetch it."""
+        import re as _re
+
+        from scrapers import webcli
+
         try:
-            page.goto(player_url, timeout=120_000)
-            page.wait_for_timeout(5000)
-
-            picked_src = page.evaluate(_PICK_PROFILE_BODYSHOT_JS)
-            if not picked_src:
+            html = webcli.fetch_page_html(
+                player_url, wait_selector='img[src*="playerbodyshot"]',
+                timeout_ms=60_000)
+            m = _re.search(r'<img[^>]+src="([^"]*playerbodyshot[^"]+)"', html)
+            if not m:
                 return None
-
-            full_url = _upgrade_bodyshot_url(picked_src)
-            resp = page.goto(full_url, wait_until="domcontentloaded", timeout=60_000)
-            if not resp or not resp.ok:
+            raw = webcli.fetch_bytes(_upgrade_bodyshot_url(m.group(1)))
+            if not raw or len(raw) < 5000 or raw.startswith(b"<html"):
                 return None
-
-            raw = resp.body()
-            if len(raw) < 5000 or raw.startswith(b"<html"):
-                return None
-
             im = Image.open(BytesIO(raw))
             if not _is_acceptable(im):
                 return None
             return raw
         except Exception as e:
-            console.print(f"[yellow]   Profile bodyshot failed for {player_url}: {type(e).__name__}[/yellow]")
+            console.print(f"[yellow]   Profile bodyshot failed for {player_url}: "
+                          f"{type(e).__name__}[/yellow]")
             return None
-        finally:
-            page.close()
 
     def fetch_cdn_bodyshot(self, player_id: str) -> bytes | None:
-        """Fetch bodyshot directly from HLTV CDN when profile DOM interception fails."""
+        """Fetch bodyshot from the HLTV CDN when the profile page failed."""
+        from scrapers import webcli
+
         pid = (player_id or "").strip()
         if not pid:
             return None
-
         for cdn_url in _cdn_bodyshot_urls(pid):
-            page = self._new_page()
-            try:
-                resp = page.goto(cdn_url, wait_until="domcontentloaded", timeout=60_000)
-                if not resp or not resp.ok:
-                    continue
-                raw = resp.body()
-                if len(raw) <= 5000 or raw.startswith(b"<html"):
-                    continue
-                im = Image.open(BytesIO(raw))
-                if _is_acceptable(im):
-                    return raw
-            except Exception:
+            raw = webcli.fetch_bytes(cdn_url)
+            if not raw or len(raw) <= 5000 or raw.startswith(b"<html"):
                 continue
-            finally:
-                page.close()
+            im = Image.open(BytesIO(raw))
+            if _is_acceptable(im):
+                return raw
         return None
 
     def try_profile_and_cdn(self, player_url: str, player_id: str) -> bytes | None:
@@ -335,18 +308,32 @@ class CloakAvatarFetcher:
         return None
 
     def scrape_match_roster(self, match_url: str) -> list[dict]:
-        """Scrape match-page lineup for nickname → profile URL pairs."""
-        page = self._new_page()
+        """Match-page lineup as nickname -> profile URL pairs."""
+        import re as _re
+
+        from scrapers import webcli
+
         try:
-            page.goto(match_url, timeout=120_000)
-            page.wait_for_timeout(3000)
-            players = page.evaluate(_PICK_ROSTER_JS)
-            return players or []
+            html = webcli.fetch_page_html(
+                match_url, wait_selector="img.player-photo", timeout_ms=90_000)
         except Exception as e:
             console.print(f"[yellow]   Roster scrape failed: {type(e).__name__}[/yellow]")
             return []
-        finally:
-            page.close()
+
+        players: list[dict] = []
+        for tag in _re.findall(r"<img[^>]+player-photo[^>]*>", html):
+            alt = _re.search(r'alt="([^"]*)"', tag)
+            src = _re.search(r'src="([^"]*)"', tag)
+            anchor = _re.search(r'<a[^>]+href="(/player/[^"]+)"[^>]*>\s*$', html[:html.find(tag)])
+            nick = ""
+            if alt:
+                nick = (alt.group(1) or "").strip()
+                nick_m = _re.search(r"'([^']+)'", nick)
+                nick = (nick_m.group(1) if nick_m else nick.split(" ")[-1]).lower()
+            player_url = f"https://www.hltv.org{anchor.group(1)}" if anchor else None
+            if nick:
+                players.append({"nickname": nick, "playerUrl": player_url})
+        return players
 
     
 

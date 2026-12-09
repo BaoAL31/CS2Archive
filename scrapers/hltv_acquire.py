@@ -1,11 +1,13 @@
 """
-HLTV demo acquisition via CloakBrowser (download + extract + map selection).
+HLTV demo acquisition via Playwright Chromium (download + extract + map selection).
 Used by pipeline step 1 and `main.py hltv match`.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -48,42 +50,64 @@ def _navigate_with_retry(
                 raise
 
 
+@contextmanager
+def _hltv_context(profile: Path, *, headless: bool):
+    """Open an anti-automation Playwright Chromium persistent context.
+
+    Prefers a real Chrome/Chromium binary on PATH. ``--enable-automation`` is
+    removed and ``--disable-blink-features=AutomationControlled`` is added —
+    the documented Playwright setup for Cloudflare-protected HLTV pages.
+    """
+    from playwright.sync_api import sync_playwright
+
+    options: dict = {
+        "headless": headless,
+        "viewport": {"width": 1920, "height": 1080},
+        "locale": "en-US",
+        "ignore_default_args": ["--enable-automation"],
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    if shutil.which("google-chrome") or shutil.which("google-chrome-stable"):
+        options["channel"] = "chrome"
+    else:
+        chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+        if chromium:
+            options["executable_path"] = chromium
+
+    profile.mkdir(parents=True, exist_ok=True)
+    playwright = sync_playwright().start()
+    context = None
+    try:
+        context = playwright.chromium.launch_persistent_context(str(profile.resolve()), **options)
+        yield context
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+        playwright.stop()
+
+
 def fetch_hltv_page_html(
     url: str,
     *,
     wait_selector: str = 'a[href*="/matches/"]',
-    headless: bool = True,
+    headless: bool = False,
     profile_dir: Path | None = None,
     timeout_ms: int = 60_000,
 ) -> str:
-    """Fetch an HLTV page HTML via CloakBrowser persistent context (Cloudflare-safe).
+    """Fetch an HLTV page HTML through the shared ``web`` browser.
 
-    Each call opens its own persistent context (reusing the `.sessions/hltv-cloak`
-    profile) and closes it, so no Playwright instance is shared across threads (the
-    source of the old CDP flakiness). Callers must not launch the same persistent
-    profile concurrently (Chromium profile lock) — current callers run sequentially.
+    agent-web keeps one persistent, logged-in Chromium per session, so HLTV
+    (Cloudflare) is a real navigation instead of a request that gets reset.
+    ``profile_dir`` is accepted for backwards compatibility and ignored — the
+    browser profile now belongs to the agent-web session.
     """
-    from cloakbrowser import launch_persistent_context
+    from scrapers import webcli
 
-    profile = profile_dir or DEFAULT_PROFILE_DIR
-    profile.mkdir(parents=True, exist_ok=True)
-    ctx = launch_persistent_context(
-        str(profile.resolve()),
-        headless=headless,
-        viewport={"width": 1920, "height": 1080},
-        humanize=True,
-        channel="chrome",
-    )
-    try:
-        page = ctx.new_page()
-        return _navigate_with_retry(
-            page, url, wait_selector=wait_selector, timeout_ms=timeout_ms
-        )
-    finally:
-        try:
-            ctx.close()
-        except Exception:
-            pass
+    return webcli.fetch_page_html(
+        url, wait_selector=wait_selector or None, timeout_ms=timeout_ms)
 
 
 def match_slug_from_url(url: str) -> str:
@@ -171,63 +195,56 @@ def _download_with_browser(
     headless: bool,
     max_retries: int = 3,
 ) -> Path:
-    """Download demo via CloakBrowser. Retry with random delay if error page appears."""
-    from cloakbrowser import launch_persistent_context
+    """Download the demo archive through the shared ``web`` browser.
+
+    The endpoint is Cloudflare-signed and only yields a file when the download
+    is started from inside the logged-in browser session, so this is a real
+    click on "Demo download" in agent-web, not an HTTP GET.
+    """
     import random
     import time
 
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    from scrapers import webcli
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-    ctx = launch_persistent_context(
-        str(profile_dir.resolve()),
-        headless=headless,
-        viewport={"width": 1920, "height": 1080},
-        humanize=True,
-        channel="chrome",
-    )
-
+    # The match page carries the signed endpoint on the Rewatch button
+    # (``<a data-demo-link="/download/demo/<id>">``). Asking the browser for
+    # that URL directly is one navigation instead of clicking a control that
+    # sits under a sticky header.
+    download_url = match_url
+    try:
+        _page = webcli.fetch_page_html(match_url, wait_selector="a[data-demo-link-button]",
+                                       timeout_ms=90_000)
+        _m = re.search(r'data-demo-link="(/download/demo/\d+)"', _page)
+        if _m:
+            download_url = "https://www.hltv.org" + _m.group(1)
+    except Exception:  # noqa: BLE001 - fall back to clicking the page
+        download_url = match_url
+    last: Exception | None = None
     for attempt in range(1, max_retries + 1):
-        page = ctx.new_page()
         try:
-            page.goto(match_url, timeout=120_000)
-            page.wait_for_selector(
-                "[data-demo-link], [data-demo-link-button]",
-                state="visible",
-                timeout=60_000,
-            )
-            console.print(f"  [cyan]Clicking 'Demo download' (attempt {attempt}/{max_retries})...[/cyan]")
-            with page.expect_download(timeout=120_000) as dl_info:
-                page.locator("text=Demo download").first.click(force=True)
-            dl = dl_info.value
-            ext = Path(dl.suggested_filename).suffix or ".rar"
-            if dest_path.suffix.lower() not in ARCHIVE_EXTENSIONS:
-                dest_path = dest_path.with_suffix(ext)
-            dl.save_as(str(dest_path))
-            dl = None
-            try:
-                ctx.close()
-            except Exception:
-                pass
-            time.sleep(0.5)
-            console.print(f"  [green]Downloaded: {dest_path.name} ({dest_path.stat().st_size / 1024 / 1024:.0f} MB)[/green]")
-            return dest_path
-        except Exception as e:
-            console.print(f"  [yellow]Attempt {attempt} failed: {e}[/yellow]")
-            try:
-                page.close()
-            except Exception:
-                pass
+            console.print(f"  [cyan]Downloading demo (attempt "
+                          f"{attempt}/{max_retries}): {download_url}[/cyan]")
+            # A GOTV archive is several hundred MB; the CLI's HTTP timeout has
+            # to cover the whole transfer, not just the click (measured 575 MB,
+            # ~2-3 min on this line — 3 min timed out mid-transfer).
+            saved = webcli.download(
+                download_url, dest_path,
+                click=None if download_url != match_url else "css=[data-demo-link-button]",
+                timeout_ms=900_000)
+            if saved.suffix.lower() not in ARCHIVE_EXTENSIONS:
+                saved = saved.rename(saved.with_suffix(".rar"))
+            mb = saved.stat().st_size / 1024 / 1024
+            console.print(f"  [green]Downloaded: {saved.name} ({mb:.0f} MB)[/green]")
+            return saved
+        except Exception as exc:  # noqa: BLE001 - retried below, re-raised after
+            last = exc
+            console.print(f"  [yellow]Attempt {attempt} failed: {exc}[/yellow]")
             if attempt < max_retries:
                 wait = random.uniform(4, 8)
                 console.print(f"  [yellow]Retrying in {wait:.0f}s...[/yellow]")
                 time.sleep(wait)
-
-    try:
-        ctx.close()
-    except Exception:
-        pass
-    raise RuntimeError(f"Download failed after {max_retries} attempts")
+    raise RuntimeError(f"Download failed after {max_retries} attempts: {last}")
 
 
 def _ensure_extracted(archive_path: Path, folder: Path) -> list[Path]:
@@ -280,7 +297,7 @@ def resolve_demo_for_pov(
         archive = None
 
     if archive is None:
-        console.print(f"[cyan]   [DL] Downloading match archive via CloakBrowser...[/cyan]")
+        console.print(f"[cyan]   [DL] Downloading match archive via agent-web...[/cyan]")
         dest = folder / slug  # extension filled by browser
         archive = _download_with_browser(match_url, dest, profile, headless=headless)
         if archive.stat().st_size < MIN_ARCHIVE_BYTES:
@@ -336,7 +353,7 @@ def acquire_match(
             archive = None
 
         if archive is None:
-            console.print("[cyan]   [DL] Downloading via CloakBrowser...[/cyan]")
+            console.print("[cyan]   [DL] Downloading via agent-web...[/cyan]")
             dest = folder / slug
             archive = _download_with_browser(match_url, dest, profile, headless=headless)
             if archive.stat().st_size < MIN_ARCHIVE_BYTES:

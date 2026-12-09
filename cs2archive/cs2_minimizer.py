@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import enum
+import os
 import threading
 import time
 from pathlib import Path
@@ -26,13 +27,24 @@ SWP_NOACTIVATE = 0x0010
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+# Win32 window APIs do not exist off Windows. Keep the names bound so this
+# module imports cleanly on POSIX; every helper below short-circuits instead of
+# dereferencing them. CS2/HLAE rendering itself stays Windows-only.
+_IS_WINDOWS = os.name == "nt"
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+if _IS_WINDOWS:
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+else:
+    user32 = None
+    kernel32 = None
+    WNDENUMPROC = None
 
 
 def _get_window_title(hwnd: int) -> str:
+    if not _IS_WINDOWS:
+        return ""
     length = user32.GetWindowTextLengthW(hwnd)
     if length == 0:
         return ""
@@ -42,12 +54,16 @@ def _get_window_title(hwnd: int) -> str:
 
 
 def _get_pid_for_hwnd(hwnd: int) -> int:
+    if not _IS_WINDOWS:
+        return 0
     pid = ctypes.c_ulong()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return pid.value
 
 
 def _find_cs2_windows() -> list[tuple[int, str]]:
+    if not _IS_WINDOWS:
+        return []
     results: list[tuple[int, str]] = []
 
     def enum_callback(hwnd: int, _: int) -> bool:
@@ -74,6 +90,8 @@ def _find_cs2_windows() -> list[tuple[int, str]]:
 
 def ensure_cs2_closed() -> None:
     """Minimize all CS2 windows (used before render to free GPU)."""
+    if not _IS_WINDOWS:
+        return
     for hwnd, _ in _find_cs2_windows():
         if user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_MINIMIZE)
@@ -87,6 +105,8 @@ def focus_cs2(restore: bool = True) -> bool:
     can reliably steal focus — this is what makes rendering run at full speed
     instead of being throttled while CS2 sits minimized/unfocused.
     """
+    if not _IS_WINDOWS:
+        return False
     windows = _find_cs2_windows()
     if not windows:
         return False
@@ -110,6 +130,8 @@ def park_cs2(hwnd: int) -> None:
     Background engine sleep is disabled in the render cfg, not by moving the
     window outside the desktop (which can itself cause presentation occlusion).
     """
+    if not _IS_WINDOWS:
+        return
     if not user32.IsWindow(hwnd):
         return
     if user32.IsIconic(hwnd):
@@ -340,6 +362,8 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 def _cs2_process_ids() -> list[int]:
     """PIDs of every running cs2.exe (by image name, not window title)."""
+    if not _IS_WINDOWS:
+        return []
     pids: list[int] = []
 
     def callback(hwnd: int, _: int) -> bool:
@@ -362,6 +386,8 @@ def _cs2_process_ids() -> list[int]:
 
 def _process_write_bytes(pid: int) -> int | None:
     """WriteTransferCount for *pid* (bytes written), or None when unreadable."""
+    if not _IS_WINDOWS:
+        return None
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return None

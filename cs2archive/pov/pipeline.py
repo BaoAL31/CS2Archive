@@ -1241,10 +1241,10 @@ class Pipeline:
             render_args += ["--voice-indicators", self._voice_indicator_style()]
         if skip_failed:
             render_args += ["--skip-failed-rounds"]
-        # Capture resolution is the pro's own prosettings resolution
-        # (capture_res.capture_size_for_player), scaled down only to fit this
-        # machine; it is ALSO the delivered size — nothing rescales the master.
-        # CLI --width/--height still overrides.
+        # Capture resolution is the POV aspect ratio at this machine's
+        # maximum (capture_res.capture_size_for_player), capped at the
+        # desktop and the 2560x1440 export target. CLI --width/--height
+        # still overrides.
         from cs2archive.capture_res import (
             capture_size_for_aspect,
             capture_size_for_player,
@@ -1273,7 +1273,7 @@ class Pipeline:
             _dw, _dh = delivery_size()
             print(f"  [capture] {hlae_w}x{hlae_h} "
                   f"{self.meta.get('aspect_ratio', '')} "
-                  f"(the pro's own resolution; delivered stretched to {_dw}x{_dh})")
+                  f"(aspect maximum; delivered stretched to {_dw}x{_dh})")
         player = (self.meta.get("player") or "").strip()
         if player:
             render_args += ["--player", player]

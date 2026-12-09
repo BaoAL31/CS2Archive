@@ -19,15 +19,18 @@ from cs2archive.overlay.overlay_encode import (
     _ffmpeg_encode,
     _remux_source_audio,
 )
+from cs2archive.config import settings
 
-FFMPEG = r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe"
-FFPROBE = "ffprobe"
+FFMPEG = settings.ffmpeg_exe
+FFPROBE = settings.ffprobe_exe
 
 
 def _make_av(path: Path, duration: float = 2.0) -> None:
     r = subprocess.run(
         [FFMPEG, "-y",
-         "-f", "lavfi", "-i", f"testsrc=s=320x240:d={duration}:r=30",
+         # Noise keeps the encoded batches above _overlay_output_valid's 100 KB
+         # floor on every codec (AV1 compresses clean testsrc to ~17 KB/s).
+         "-f", "lavfi", "-i", f"testsrc=s=320x240:d={duration}:r=30,noise=alls=60:allf=t",
          "-f", "lavfi", "-i", f"sine=frequency=440:d={duration}",
          "-c:v", "libx264", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "128k",

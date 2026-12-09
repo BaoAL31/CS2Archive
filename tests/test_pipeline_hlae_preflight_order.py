@@ -6,9 +6,13 @@ render_pov. With CSDM's settings.json still naming an HLAE for a previous CS2
 build, the gate hard-failed RENDER_HLAE_CS2_MISMATCH and the auto-adapt below it
 never ran — three wasted daemon cycles on wicadia Cache.
 """
+import sys
 from pathlib import Path
 
+import pytest
 
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the HLAE version gate is Windows-only")
 def test_pipeline_adapts_hlae_before_the_gate(monkeypatch, tmp_path):
     """step_render must call ensure_hlae_for_cs2() before assert_render_versions()."""
     from cs2archive.pov import pipeline

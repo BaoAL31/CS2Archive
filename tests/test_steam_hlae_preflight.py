@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
+
+import pytest
 
 from cs2archive.render.hook_aware import (
     block_steam_overlay,
@@ -31,6 +34,7 @@ def test_ensure_steam_appid_rewrites_trailing_nul(tmp_path):
     assert path.read_bytes() == b"730\n"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Steam overlay DLL blocking is a Windows-only preflight")
 def test_block_steam_overlay_renames_dlls(tmp_path):
     (tmp_path / "GameOverlayRenderer64.dll").write_bytes(b"x")
     (tmp_path / "GameOverlayRenderer.dll").write_bytes(b"y")
@@ -47,6 +51,7 @@ def test_block_steam_overlay_renames_dlls(tmp_path):
     assert block_steam_overlay(tmp_path) == []
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Steam overlay DLL blocking is a Windows-only preflight")
 def test_block_steam_overlay_renames_bin_copies(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

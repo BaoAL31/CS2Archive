@@ -19,6 +19,7 @@ would fight the user.
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 
 ES_CONTINUOUS = 0x80000000
@@ -32,6 +33,9 @@ def assert_awake() -> bool:
     """Hold a system power request until the process exits. Idempotent."""
     global _asserted
     if _asserted:
+        return True
+    if os.name != "nt":
+        # No Win32 power-request API on POSIX: nothing to hold, no-op success.
         return True
     try:
         result = ctypes.windll.kernel32.SetThreadExecutionState(
@@ -61,6 +65,8 @@ def display_off() -> bool:
     display-off with no request reads as "user away" and the machine drops into
     Modern Standby, which is what killed a render on 2026-11-13.
     """
+    if os.name != "nt":
+        return True  # POSIX: no DPMS message bus; nothing to do.
     try:
         ctypes.windll.user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND,
                                           SC_MONITORPOWER, _MONITOR_OFF)
@@ -71,6 +77,8 @@ def display_off() -> bool:
 
 def display_on() -> bool:
     """Wake the display (the inverse of ``display_off``)."""
+    if os.name != "nt":
+        return True  # POSIX: no DPMS message bus; nothing to do.
     try:
         ctypes.windll.user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND,
                                           SC_MONITORPOWER, _MONITOR_ON)
@@ -117,7 +125,7 @@ class DisplayDarkener(threading.Thread):
 def release_awake() -> None:
     """Drop the power request (the process exiting does this anyway)."""
     global _asserted
-    if not _asserted:
+    if not _asserted or os.name != "nt":
         return
     try:
         ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)

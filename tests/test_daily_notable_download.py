@@ -13,7 +13,10 @@ class _FakeStat:
 
 
 class _FakeDem(Path):
-    _flavour = type(Path())._flavour
+    # Python >= 3.13 dropped Path._flavour; older versions need it to make a
+    # Path subclass concrete.
+    if hasattr(type(Path()), "_flavour"):
+        _flavour = type(Path())._flavour
 
     def __init__(self, name: str, mtime: float):
         super().__init__(name)

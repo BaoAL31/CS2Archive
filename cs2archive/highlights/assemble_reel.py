@@ -409,19 +409,21 @@ def _composite_pass(
             vf = (
                 "[0:v]fps={fps},settb=AVTB,setpts=PTS-STARTPTS[v];"
                 "[v][1:v]overlay=(main_w-overlay_w)/2:"
-                "(main_h-overlay_h-{margin}):format=auto,format=yuv420p[out]"
-            ).format(fps=TARGET_FPS, margin=avatar_bottom_margin)
+                "(main_h-overlay_h-{margin}):format=auto,format=yuv420p{hw}[out]"
+            ).format(fps=TARGET_FPS, margin=avatar_bottom_margin,
+                     hw=encode.hw_upload())
         else:
             _dbg("avatar", f"{nick}: no cutout found - no overlay for seg {i:03d}")
-            vf = "[0:v]fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[out]".format(
-                fps=TARGET_FPS
+            vf = ("[0:v]fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+                  "format=yuv420p{hw}[out]").format(
+                fps=TARGET_FPS, hw=encode.hw_upload()
             )
 
         cmd += [
             "-filter_complex", vf,
             "-map", "[out]", "-map", "0:a?",
             *encode.codec_args(encode.FINAL),
-            "-profile:v", "high", "-pix_fmt", "yuv420p", "-level", "4.2",
+            *encode.delivery_tags(encode.FINAL, "4.2"),
             "-c:a", "copy",
             "-movflags", "+faststart",
             str(dst),
@@ -469,14 +471,23 @@ def _xfade_pass(
 
     # Video: chain of xfades. Offset k = sum(dur_0..k-1) - k*fade.
     cur = f"[v0]"
+    if n == 1:
+        parts.append(f"[v0]format=nv12{encode.hw_upload()}[vout]")
     offset = 0.0
     for k in range(1, n):
         offset += durations[k - 1] - fade
-        out_lbl = f"[x{k}]" if k < n - 1 else "[vout]"
-        parts.append(
-            f"{cur}[v{k}]xfade=transition=fade:duration={fade}:offset={offset:.6f}{out_lbl}"
-        )
-        cur = out_lbl
+        if k < n - 1:
+            parts.append(
+                f"{cur}[v{k}]xfade=transition=fade:duration={fade}"
+                f":offset={offset:.6f}[x{k}]"
+            )
+        else:
+            # Last link also hands the frames to the encoder's memory.
+            parts.append(
+                f"{cur}[v{k}]xfade=transition=fade:duration={fade}"
+                f":offset={offset:.6f},format=nv12{encode.hw_upload()}[vout]"
+            )
+        cur = f"[x{k}]" if k < n - 1 else "[vout]"
 
     if has_audio:
         cur_a = "[a0]"
@@ -491,7 +502,7 @@ def _xfade_pass(
         cmd += ["-map", "[aout]"]
     cmd += [
         *encode.codec_args(encode.FINAL),
-        "-profile:v", "high", "-pix_fmt", "yuv420p", "-level", "4.2",
+        *encode.delivery_tags(encode.FINAL, "4.2"),
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart",
         str(output),

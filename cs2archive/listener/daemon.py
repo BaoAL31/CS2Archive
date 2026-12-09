@@ -581,31 +581,48 @@ class State:
 
 
 class SingleInstance:
-    """Best-effort Windows process lock using an exclusive lock file."""
+    """Best-effort process lock using an exclusive lock file.
+
+    Windows uses ``msvcrt``; POSIX uses ``fcntl.flock``. Both are advisory, so
+    a second listener on the same state file fails loudly instead of racing.
+    """
 
     def __init__(self, path: Path):
         self.path = path
         self.handle = None
 
     def __enter__(self):
-        import msvcrt
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, "a+", encoding="ascii")
         try:
-            msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             self.handle.close()
+            self.handle = None
             raise RuntimeError("another match listener is already running") from exc
         return self
 
     def __exit__(self, *_):
-        import msvcrt
+        if self.handle is None:
+            return
         try:
-            self.handle.seek(0)
-            msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
-            self.handle.close()
+            if os.name == "nt":
+                import msvcrt
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
+        finally:
+            self.handle.close()
+            self.handle = None
 
 
 def _cards_already_uploaded(cards: list[str], *, root: Path | None = None) -> bool:
@@ -1151,12 +1168,21 @@ def _pipeline_lock_held() -> bool:
     except OSError:
         return False
     try:
-        import msvcrt
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return True
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            # POSIX: same nonblocking probe as the Windows byte-range lock.
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     except (ImportError, OSError):
         return False
@@ -1857,7 +1883,7 @@ async def poll_once(args, state: State) -> None:
     # current top 20. --no-refresh-teams pins the cached list instead.
     if not state.data["teams"] or (args.refresh_teams and teams_stale(state)):
         html = await asyncio.to_thread(fetch_hltv_page_html, args.rankings_url,
-                                        headless=True, wait_selector=None)
+                                        headless=False, wait_selector=None)
         teams = parse_top_teams(html)
         if not teams:
             raise RuntimeError("HLTV rankings page contained no team names")
@@ -1873,7 +1899,7 @@ async def poll_once(args, state: State) -> None:
     results_html = await asyncio.to_thread(
         fetch_hltv_page_html,
         f"{settings.hltv_base_url}/results",
-        headless=True,
+        headless=False,
         wait_selector=".results-holder .result-con",
     )
     result_links = parse_match_links(
@@ -1882,14 +1908,14 @@ async def poll_once(args, state: State) -> None:
     if event_url:
         # Pinned: the notable-team gate is scoped to this one event.
         event_html = await asyncio.to_thread(fetch_hltv_page_html, event_url,
-                                             headless=True, wait_selector=None)
+                                             headless=False, wait_selector=None)
         event_ids = parse_event_match_ids(event_html)
         scheduled = parse_scheduled_matches(event_html)
         if not any(item.live or item.unix_ms for item in scheduled):
             tab = event_matches_url(event_url)
             if tab != event_url:
                 tab_html = await asyncio.to_thread(
-                    fetch_hltv_page_html, tab, headless=True, wait_selector=None)
+                    fetch_hltv_page_html, tab, headless=False, wait_selector=None)
                 extra = parse_scheduled_matches(tab_html)
                 if extra:
                     scheduled = extra
@@ -1911,7 +1937,7 @@ async def poll_once(args, state: State) -> None:
             # than tracking nothing at all, and say so loudly.
             event_url = DEFAULT_EVENT_URL
             event_html = await asyncio.to_thread(
-                fetch_hltv_page_html, event_url, headless=True,
+                fetch_hltv_page_html, event_url, headless=False,
                 wait_selector=None)
             event_ids = parse_event_match_ids(event_html)
             scheduled = parse_scheduled_matches(event_html)
@@ -1929,7 +1955,7 @@ async def poll_once(args, state: State) -> None:
                 # Enrich with the event page's scheduled/live list so
                 # hltv_next_12h still works in auto mode.
                 event_html = await asyncio.to_thread(
-                    fetch_hltv_page_html, resolved_url, headless=True,
+                    fetch_hltv_page_html, resolved_url, headless=False,
                     wait_selector=None)
                 event_ids = parse_event_match_ids(event_html)
                 scheduled = parse_scheduled_matches(event_html)
@@ -2162,6 +2188,14 @@ async def main(args) -> None:
         while True:
             try:
                 await poll_once(args, state)
+                # A successful poll clears the recorded error: otherwise
+                # --status keeps reporting a failure that has already been
+                # fixed (a 2026-11-29 CloakBrowser message survived ten
+                # successful polls, which reads as "the listener is broken").
+                if state.data.get("last_error") or state.data.get(
+                        "consecutive_poll_failures"):
+                    state.data["last_error"] = None
+                    state.data["consecutive_poll_failures"] = 0
                 state.save()
                 consecutive_failures = 0
             except Exception as exc:

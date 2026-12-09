@@ -572,21 +572,21 @@ async def main() -> None:
                 print(f"[OK] Downloaded {len(demos)} demo(s) to {demo_folder}")
             except Exception as e:
                 print(f"  [WARN] HuggingFace download failed: {e}")
-                print("  [FALLBACK] Trying CloakBrowser download...")
+                print("  [FALLBACK] Trying browser (agent-web) download...")
                 from scrapers.hltv_acquire import acquire_match
                 result = await asyncio.to_thread(acquire_match, match_url, force=False, headless=True)
                 if result.status.value == "failed":
-                    print(f"[ERR] CloakBrowser download also failed: {result.error}")
+                    print(f"[ERR] browser (agent-web) download also failed: {result.error}")
                     sys.exit(1)
-                print(f"[OK] Downloaded via CloakBrowser to {demo_folder}")
+                print(f"[OK] Downloaded via agent-web to {demo_folder}")
         else:
-            print("[DL] No HF root — downloading via CloakBrowser...")
+            print("[DL] No HF root — downloading via agent-web...")
             from scrapers.hltv_acquire import acquire_match
             result = await asyncio.to_thread(acquire_match, match_url, force=False, headless=True)
             if result.status.value == "failed":
-                print(f"[ERR] CloakBrowser download failed: {result.error}")
+                print(f"[ERR] browser (agent-web) download failed: {result.error}")
                 sys.exit(1)
-            print(f"[OK] Downloaded via CloakBrowser to {demo_folder}")
+            print(f"[OK] Downloaded via agent-web to {demo_folder}")
 
         existing_demos = list(demo_folder.glob("*.dem"))
         if not existing_demos:
@@ -614,7 +614,7 @@ async def main() -> None:
             print(f"  [WARN] Failed to update team roster from {dem.name}: {e}")
     print(f"  [OK] Resolved {len(demo_steamids)} players from demos")
 
-    print(f"[AVATAR] Fetching {len(unique_players)} unique players (CloakBrowser)...")
+    print(f"[AVATAR] Fetching {len(unique_players)} unique players (agent-web)...")
     avatar_cache: dict[str, str] = {}
     avatar_script = _write_avatar_worker(unique_players, match_url, str(ratings_path))
     try:

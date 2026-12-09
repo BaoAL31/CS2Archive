@@ -20,11 +20,10 @@ Reads all POV metadata from the backlog file. Runs steps 1-6 in order (analyze �
 
 **Uploading is automatic.** After step 6 the pipeline hands the finished video to `upload_pending.py` in its own console (default; `--no-upload` opts out, and the listener passes it so the listener's spawn/ledger stays the only one). `upload_pending.py` skips `completed` metas, retries crashed uploads, and purges the render dir once every variant is uploaded — running it by hand is a repair path, not the normal flow. Step 4 (overlay) is the default product. `--raw-only` skips overlay entirely — no overlay work directory or util_cams are created. `--until 3` also stops before overlay.
 
-**Overlay step (step 4) does three things (freeze is opt-in, keyboard is opt-out):**
+**Overlay step (step 4) does two things (keyboard is opt-out):**
 
 1. Renders utility throw flight clips via CSDM `build_flight_command()` (chase camera) then composites as PiP overlays at bottom-left. PiPs are **keycap-free**: the render passes `burn_input_overlay=False` so CS2UtilArchive's keyboard/mouse burn never lands on the clip, and the PiP reads the flight-only source (`pip_cameras_for_util_type`). This matters most for single-camera he/flash jobs, whose deliverable path IS the standalone `flight_<throw>.mp4`.
 2. Extracts keyboard states via demoparser2 and composites the input sprites (**ON by default**; `--no-keyboard` for PiPs only).
-3. With `--freeze`, inserts lineup freeze holds in the main POV before each non-straightforward throw (**OFF by default**). Non-straightforward = CS2UtilArchive `classify_throw` plus a CS2Archive tightened-open-lob gate: a blocked sightline whose trajectory stays in the thrower's own air volume for ≥250u (`LOFT_EXIT_MAX`) is intuitive, not a lineup. The pre-pass rewrites the sidecar offsets/durations *expanded* for the holds (batch boundaries + the voice mix need that), but the compositor maps demo ticks against the **pristine** timeline and then pushes each frame past the holds (`freeze_frame_plan` / `expand_frame`). Re-mapping on the expanded sidecar stretched each frozen round and made the PiP after a hold drift.
 
 Throw clips are rendered in sequence via CSDM/HLAE — this takes ~1-2 minutes per throw. For a full match with 20+ throws, budget 30-60 minutes.
 

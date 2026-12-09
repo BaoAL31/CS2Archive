@@ -26,7 +26,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=73491,
                     help="Pinned CloakBrowser fingerprint seed (must match "
                          "upload_youtube_shorts._pin_tiktok_fingerprint)")
-    ap.add_argument("--profile-dir", default=r"D:\Projects\CS2Archive\.cloak-tiktok-profile")
+    ap.add_argument("--profile-dir",
+                    default=str(Path(__file__).resolve().parents[2] / ".cloak-tiktok-profile"))
     ap.add_argument("--timeout", type=int, default=600)
     args = ap.parse_args()
 

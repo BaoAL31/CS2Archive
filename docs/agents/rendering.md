@@ -72,7 +72,7 @@ HLAE must match the running CS2 build: `render_version_check.py` hard-fails befo
 
 **Steam-online hook flake (long-running):** HLAE sometimes injects (`AfxHookSource2` in `cs2.exe`) but never starts ffmpeg — vanilla `+playdemo` / `Raw files not found`. Mitigations and what is *not* proven live in `docs/bugs/hlae-steam-online-hook.md`. Code: `scripts/hook_aware.py`. Do not toggle Steam offline from an agent.
 
-## Resolution policy (capture at the pro's res, deliver 2560x1440)
+## Resolution policy (capture the aspect at machine max, deliver 2560x1440)
 
 Two separate sizes, and only one of them is negotiable.
 
@@ -95,13 +95,17 @@ to be had: gamescope's `-S stretch` only affects what the operator sees during a
 and capture-side blitting was rejected — it would change the HUD/crosshair pixel geometry
 away from what the player actually saw.
 
-**Capture is the pro's own resolution** (`cs2archive/capture_res.py`, 2026-12): prosettings
-`resolution` from `player_accounts.json` — 1280x960 for Jorko, 1024x768 for TeSeS,
-1920x1080 for a 16:9 pro. It is scaled *down* only when the recorded resolution is bigger
-than this desktop or the 2560x1440 export cap (`fit_within_machine`, aspect preserved); a
-record with no usable resolution falls back to the aspect-correct machine maximum.
-Rendering a 4:3 POV at 1920x1440 only produced 2.25x the pixels to resample back down, so
-the delivery canvas stopped driving capture (superseding CR-17's machine maximum).
+**Capture is the POV's aspect ratio at this machine's maximum**
+(`cs2archive/capture_res.py`, 2026-12): the pro's aspect drives framing and the pixel count
+is the highest even size that fits the desktop and the 2560x1440 export cap
+(`capture_size_for_aspect`) — 1920x1440 for 4:3 on a 1440p desktop, 1440x1080 on a 1080p
+one, 2560x1440 for 16:9. The pro's recorded `resolution` from `player_accounts.json` is
+only an aspect source when `aspect_ratio` is missing. At a fixed aspect the view, FOV and
+model proportions are identical at every resolution. The crosshair was the open question
+(post-1.41.8 CVars are pixel values), so it was A/B'd against pro-res footage of the same
+round (`frozen`, Inferno): the 1440p capture draws it at thickness 3 / span 7 vs 2 / 4 at
+960p, and 2 / 5 after downscaling the 1440p frame back to 960p. CS2 therefore scales the
+crosshair with the backbuffer; the capture policy does not change its apparent size.
 
 Height must stay within the desktop height: **HLAE clamps height but keeps the
 requested width**, so `--width 1920 --height 1440` on a 1080p desktop yields a
@@ -217,6 +221,13 @@ Output is `combined.mp4` in the same folder. Concat is incremental (one batch at
   JPEG capture is a dead end — flat 11 fps on RAM *and* SSD at q75 and q90, i.e.
   the engine's own JPEG encoder is the wall. `render_pov` therefore asks for a
   4GB staging budget so tmpfs is always chosen.
+- **Util-cam flight clips are captured at a fixed 1920x1080 source**
+  (`CS2ARCHIVE_PIP_CAPTURE_WIDTH/HEIGHT`, default 1920x1080 — the original pipeline
+  default), independent of the delivered POV resolution. The overlay Lanczos-downscales
+  them into the small square PiP; deriving the source from a 1280x960 POV produced
+  540x304 clips and visibly soft PiPs (2026-12-07). `.pip_capture_size.json` in
+  `utility_cams/` invalidates clips rendered at the old size.
+
 - **`cs2archive/render/stream_encoder.py` drains those frames into VAAPI while
   CS2 captures** (every Linux render path; opt out with `CS2ARCHIVE_NO_STREAM_ENCODE=1`).
   TGA frames are uncompressed: 18-byte header + 2560×1440×4 = 14,745,618 bytes.

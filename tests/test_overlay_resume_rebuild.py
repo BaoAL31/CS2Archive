@@ -135,7 +135,6 @@ def _run(overlay_work, *, force_rebuild: bool):
         util_cams_root=overlay_work.work / "utility_cams",
         work_dir=overlay_work.work,
         keyboard=False,
-        freeze=False,
         force_rebuild=force_rebuild,
     )
 
@@ -212,10 +211,10 @@ def test_step_overlay_look_change_rebuilds_over_existing_work_and_final(
 
     old_look = _overlay_look(SimpleNamespace(
         overlay_style="broadcast", overlay_anim="instant",
-        keyboard=False, freeze=False, straightforward_filter=False))
+        keyboard=False, straightforward_filter=False))
     new_args = SimpleNamespace(
         overlay_style="ghost", overlay_anim="instant",
-        keyboard=False, freeze=False, straightforward_filter=False)
+        keyboard=False, straightforward_filter=False)
 
     stale = _digest(overlay_work.final)
     p = _step_pipeline(tmp_path, overlay_work, new_args, old_look)
@@ -247,10 +246,10 @@ def test_step_overlay_matching_look_still_resumes(
 
     look = _overlay_look(SimpleNamespace(
         overlay_style="auto", overlay_anim="instant",
-        keyboard=False, freeze=False, straightforward_filter=False))
+        keyboard=False, straightforward_filter=False))
     args = SimpleNamespace(
         overlay_style="auto", overlay_anim="instant",
-        keyboard=False, freeze=False, straightforward_filter=False)
+        keyboard=False, straightforward_filter=False)
 
     p = _step_pipeline(tmp_path, overlay_work, args, look)
     # A youtube video already exists in this look, so the fast path applies.

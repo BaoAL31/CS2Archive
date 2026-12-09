@@ -1,14 +1,18 @@
-"""Capture-resolution policy (CR-17).
+"""Capture-resolution policy (2026-12).
 
-The pro's own in-game resolution is ignored: every POV renders at the tallest
-resolution this machine supports **at the POV's aspect ratio**, and
-``concat_rounds`` stretches that native frame to the 16:9 export. Measured
-2026-10 on the 1920x1080 rig: requesting 1920x1440 for a 4:3 POV produced a
-1920x1080 clip — HLAE clamped the height but kept the width, silently
-switching the frame to 16:9. Hence the desktop-height ceiling.
+**The POV's aspect ratio at this machine's maximum is the capture size**:
+Jorko's 1280x960 4:3 renders at the highest even 4:3 the machine can do
+(1440x1080 on a 1080p desktop, 1920x1440 on a 1440p one), not at 1280x960.
+The pro's recorded resolution is only an aspect source when ``aspect_ratio``
+is missing. Never above the desktop height or the 2560x1440 export cap —
+measured 2026-10: requesting a backbuffer taller than the desktop makes the
+engine clamp the height but keep the width, silently changing the aspect
+ratio.
 
-Golden values below are the numbers the machine actually renders (verified with
-a 1-round probe render: 1440x1080 clip, DAR 4:3).
+The crosshair is the one HUD element whose apparent size can follow the
+backbuffer (post-1.41.8 CVars are pixel values), so a max-res capture is
+compared against pro-res footage of the same round before its conversion is
+trusted.
 """
 from __future__ import annotations
 
@@ -39,15 +43,45 @@ def test_machine_max_per_aspect(aspect: str, expected: tuple[int, int]):
     assert capture_res.capture_size_for_aspect(aspect) == expected
 
 
-def test_prosettings_resolution_is_ignored_only_its_aspect_survives():
-    """TeSeS's 1024x768 must not become the capture size."""
+def test_prosettings_resolution_does_not_cap_the_capture_size():
+    """TeSeS plays 1024x768 4:3; the 4:3 machine maximum is what gets rendered."""
     acct = {"resolution": "1024x768", "aspect_ratio": "4:3",
             "capture_width": 1024, "capture_height": 768}
     assert capture_res.capture_size_for_player(acct) == (1440, 1080)
 
 
-def test_aspect_parses_from_resolution_string_when_ratio_missing():
+def test_jorko_captures_4_3_at_the_machine_maximum():
+    acct = {"resolution": "1280x960", "aspect_ratio": "4:3",
+            "scaling_mode": "Stretched", "capture_width": 1280,
+            "capture_height": 960}
+    assert capture_res.capture_size_for_player(acct) == (1440, 1080)
+
+
+def test_resolution_string_is_only_an_aspect_source():
     acct = {"resolution": "1280x960"}
+    assert capture_res.capture_size_for_player(acct) == (1440, 1080)
+
+
+def test_capture_width_height_are_an_aspect_source_too():
+    acct = {"capture_width": 1440, "capture_height": 1080}
+    assert capture_res.capture_size_for_player(acct) == (1440, 1080)
+
+
+def test_a_4k_record_on_1080p_stays_at_the_export_aspect_maximum():
+    """4K 16:9 on a 1080p desktop: aspect preserved, capped by the desktop."""
+    acct = {"resolution": "3840x2160", "aspect_ratio": "16:9"}
+    assert capture_res.capture_size_for_player(acct) == (1920, 1080)
+
+
+def test_a_4k_resolution_on_a_1440p_desktop_stops_at_the_export_cap(monkeypatch):
+    monkeypatch.setattr(capture_res, "desktop_height", lambda: 1440)
+    monkeypatch.setattr(capture_res, "desktop_width", lambda: 2560)
+    acct = {"resolution": "3840x2160", "aspect_ratio": "16:9"}
+    assert capture_res.capture_size_for_player(acct) == (2560, 1440)
+
+
+def test_no_recorded_resolution_falls_back_to_the_aspect_maximum():
+    acct = {"aspect_ratio": "4:3"}
     assert capture_res.capture_size_for_player(acct) == (1440, 1080)
 
 

@@ -18,8 +18,9 @@ from pathlib import Path
 
 import cs2archive.pov.concat_rounds as concat_rounds
 from cs2archive.pov.concat_rounds import validate_round_offsets_sidecar
+from cs2archive.config import settings
 
-FFMPEG = r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe"
+FFMPEG = settings.ffmpeg_exe
 
 REFERENCE_SIDECAR = Path(
     r"D:\Projects\CS2Archive\renders"

@@ -218,6 +218,7 @@ def summarize(samples: list[dict], *, top_n: int = 8) -> dict:
         "cpu_pct": ("cpu", "percent"),
         "ram_used_mb": ("memory", "used_mb"),
         "disk_free_gb": ("disk", "free_gb"),
+        "render_fps": ("render_fps",),
     }
     monitor_ms = [s.get("monitor_cost_ms") for s in samples
                   if isinstance(s.get("monitor_cost_ms"), (int, float))]
@@ -308,6 +309,59 @@ def _nvml():
             return None, None
         _nvml_handle = (nv, handle)
         return _nvml_handle
+
+
+# ── amdgpu (Linux sysfs) sampler ────────────────────────────────────────────
+# This box renders on a Radeon (RADV); NVML/nvidia-smi do not exist here and the
+# GPU column was silently empty. amdgpu exposes the load-bearing numbers through
+# /sys/class/drm/card*/device — keys match the NVML ones so summarize() works.
+_AMD_SYSFS = Path("/sys/class/drm")
+
+
+def sample_gpu_amdgpu() -> dict:
+    """One GPU sample from amdgpu sysfs (NVML-compatible keys)."""
+    for device in sorted(_AMD_SYSFS.glob("card*/device")):
+        if not (device / "gpu_busy_percent").is_file():
+            continue
+        out: dict = {"driver": "amdgpu"}
+
+        def _read(name: str) -> str:
+            try:
+                return (device / name).read_text().strip()
+            except OSError:
+                return ""
+
+        try:
+            out["util_gpu"] = _num(_read("gpu_busy_percent"))
+            out["util_memory"] = _num(_read("mem_busy_percent"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            out["mem_used_mb"] = round(int(_read("mem_info_vram_used")) / 1e6)
+            out["mem_total_mb"] = round(int(_read("mem_info_vram_total")) / 1e6)
+        except (OSError, ValueError):
+            pass
+        for name in ("product_name",):
+            value = _read(name)
+            if value:
+                out["gpu_name"] = f"AMD {value}"
+                break
+        else:
+            out["gpu_name"] = "AMD GPU (amdgpu)"
+        for hwmon in device.glob("hwmon/hwmon*/temp1_input"):
+            try:
+                out["temp_gpu_c"] = round(int(hwmon.read_text()) / 1000.0)
+            except (OSError, ValueError):
+                pass
+            break
+        for power in ("power1_average", "power1_input"):
+            try:
+                out["power_draw_w"] = round(int(_read(power)) / 1e6, 2)
+                break
+            except (OSError, ValueError):
+                continue
+        return out
+    return {}
 
 
 def sample_gpu_nvml() -> dict:
@@ -408,12 +462,18 @@ class ResourceMonitor(threading.Thread):
 
     def __init__(self, out_path: Path, *, interval: float = 5.0,
                  disk_path: Path | None = None, verbose: bool = True,
-                 process_interval: float = 60.0):
+                 process_interval: float = 60.0,
+                 capture_dir: Path | None = None):
         super().__init__(daemon=True)
         self.out_path = Path(out_path)
         self.interval = max(1.0, float(interval))
         self.disk_path = Path(disk_path) if disk_path else self.out_path.parent
         self.verbose = verbose
+        # Linux CSDM writes startmovie TGAs (one per rendered frame) under the
+        # csgo capture dirs — movie/ and csdm/movie/. Counting them per tick
+        # yields the actual render FPS, the number a slow render is asked for.
+        self.capture_dir = Path(capture_dir) if capture_dir else None
+        self._prev_tga_count: int | None = None
         # A full process scan is the ONLY expensive probe here: process_iter()
         # alone is ~3 ms, but asking for cpu_percent/memory_info opens a handle
         # per process (~1.3 s with ~370 processes on this box). Sampling it every
@@ -441,7 +501,7 @@ class ResourceMonitor(threading.Thread):
             return nvml
         exe = shutil.which("nvidia-smi")
         if not exe:
-            return {}
+            return sample_gpu_amdgpu()
         data: dict = {}
         for fields in (_NVML_FIELDS, _NVML_FIELDS_CORE):
             try:
@@ -457,7 +517,7 @@ class ResourceMonitor(threading.Thread):
                 if data:
                     break
         if not data:
-            return {}
+            return sample_gpu_amdgpu()
         if scan_apps:
             data["compute_apps"] = _name_gpu_apps(data.get("compute_apps") or [])
         return data
@@ -566,6 +626,20 @@ class ResourceMonitor(threading.Thread):
         except Exception:
             return {}
 
+    def _capture_count(self) -> int:
+        """Total startmovie capture frames sitting in the capture dirs."""
+        if self.capture_dir is None:
+            return 0
+        import os
+        total = 0
+        for sub in ("movie", "csdm/movie"):
+            root = self.capture_dir / sub
+            # os.walk resolves the root (a tmpfs symlink walks its target);
+            # inner symlinks are not followed, which the capture tree does not use.
+            for _dirpath, _dirnames, filenames in os.walk(root):
+                total += sum(1 for f in filenames if f.endswith((".tga", ".jpg")))
+        return total
+
     # -- thread -----------------------------------------------------------
     def run(self) -> None:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -591,6 +665,7 @@ class ResourceMonitor(threading.Thread):
                 sysinfo, procs = self._system(scan_processes=want_processes)
                 memory = sysinfo.pop("_memory", {})
                 disk = sysinfo.pop("_disk", {})
+                tga_count = self._capture_count()
                 sample = {
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "elapsed_s": round(time.time() - self._t0, 1),
@@ -601,6 +676,11 @@ class ResourceMonitor(threading.Thread):
                     "disk": disk,
                     "top_processes": procs,
                 }
+                if self._prev_tga_count is not None and tga_count >= self._prev_tga_count:
+                    sample["render_fps"] = round(
+                        (tga_count - self._prev_tga_count) / self.interval, 1)
+                    sample["capture_tgas"] = tga_count
+                self._prev_tga_count = tga_count
                 sample["monitor_cost_ms"] = round(
                     (time.perf_counter() - tick_t0) * 1000.0, 1)
                 self.samples.append(sample)
@@ -628,6 +708,7 @@ class ResourceMonitor(threading.Thread):
             p = summary.get("gpu_power_w", {})
             c = summary.get("cpu_pct", {})
             d = summary.get("disk_free_gb", {})
+            fps = summary.get("render_fps", {})
             print(f"  [resources] {summary['samples']} samples over "
                   f"{summary.get('duration_s')}s -> {self.out_path.name}")
             print(f"    GPU {g.get('avg')}% avg / {g.get('max')}% max | "
@@ -636,6 +717,9 @@ class ResourceMonitor(threading.Thread):
             print(f"    temp {t.get('max')} C | power {p.get('max')} W | "
                   f"CPU {c.get('avg')}% avg / {c.get('max')}% max | "
                   f"disk free min {d.get('min')} GB")
+            if fps:
+                print(f"    render fps {fps.get('avg')} avg / {fps.get('max')} max "
+                      f"(capture frames per wall second)")
             for note in summary.get("verdict") or []:
                 print(f"    -> {note}")
             busy = summary.get("busiest_processes") or []

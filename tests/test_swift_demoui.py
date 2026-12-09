@@ -1,5 +1,6 @@
 """Swift HUD integration must never leave the user's game configuration changed."""
 from pathlib import Path
+import struct
 import sys
 
 import pytest
@@ -33,22 +34,39 @@ def test_mount_restores_exact_gameinfo_after_render_failure(tmp_path, monkeypatc
                         lambda: ["cs2.exe:4242"])
     csgo = tmp_path / "csgo"
     csgo.mkdir()
-    original = b'"GameInfo"\r\n{\r\n SearchPaths\r\n {\r\n  Game csgo // base\r\n }\r\n}\r\n'
+    original = b'"GameInfo"\r\n{\r\n SearchPaths\r\n {\r\n  Game\tcsgo\r\n  Mod csgo // mods\r\n }\r\n}\r\n'
     (csgo / "gameinfo.gi").write_bytes(original)
     menu, session = tmp_path / "menu.vpk", tmp_path / "session.vpk"
-    menu.write_bytes(b"menu")
-    session.write_bytes(b"session")
+    menu.write_bytes(write_vpk({"panorama/layout/hud/menu.vxml_c": b"menu"}))
+    session.write_bytes(write_vpk({"panorama/scripts/hud/session.vjs_c": b"session"}))
     with pytest.raises(RuntimeError, match="render failed"):
         with mounted_hud(csgo, menu, session):
             text = (csgo / "gameinfo.gi").read_text()
-            assert text.index("cs2archive_swift/session.vpk") < text.index("cs2archive_swift/menu.vpk")
-            assert text.index("cs2archive_swift/menu.vpk") < text.index("Game csgo // base")
+            # Upstream launcher's exact mechanism (Cs2Manager.cpp): two
+            # VPK-file Game SearchPaths, session above menu above stock
+            # csgo. VPK files are not writable dirs, so no symlinks and no
+            # pak01 merge — the stock csgo write root is untouched.
+            assert "Game csgo/overrides/swift_demo_voice_session.vpk" in text
+            assert "Game csgo/overrides/swift_demo_menu_override.vpk" in text
+            assert text.index("swift_demo_voice_session") < text.index("swift_demo_menu_override")
+            assert text.index("swift_demo_menu_override") < text.index("Game\tcsgo")
+            assert read_vpk((csgo / "overrides/swift_demo_menu_override.vpk").read_bytes()) == {
+                "panorama/layout/hud/menu.vxml_c": b"menu",
+            }
+            assert read_vpk((csgo / "overrides/swift_demo_voice_session.vpk").read_bytes()) == {
+                "panorama/scripts/hud/session.vjs_c": b"session",
+            }
+            # Space after "Game" so CSDM's tab-only replace("Game\\tcsgo", ...)
+            # cannot rewrite Swift paths into Game\\tcsgo/csdm.
+            clobbered = text.replace("Game\tcsgo", "Game\tcsgo/csdm\nGame\tcsgo", 1)
+            assert "Game csgo/overrides/swift_demo_voice_session.vpk" in clobbered
             with pytest.raises(RuntimeError, match="active|restore"):
                 with mounted_hud(csgo, menu, session):
                     pass
             raise RuntimeError("render failed")
     assert (csgo / "gameinfo.gi").read_bytes() == original
-    assert not (csgo / "overrides/cs2archive_swift/session.vpk").exists()
+    assert not (csgo / "overrides/swift_demo_menu_override.vpk").exists()
+    assert not (csgo / "overrides/swift_demo_voice_session.vpk").exists()
 
 
 def test_vpk_roundtrip_preserves_resource_names_bytes_and_crc():
@@ -57,9 +75,27 @@ def test_vpk_roundtrip_preserves_resource_names_bytes_and_crc():
         "panorama/scripts/hud/swift_demo_voice.vjs_c": b"script",
     }
     packed = write_vpk(resources)
+    # Upstream session-VPK format (sidecar build_session_vpk): v1, 12-byte header.
+    header_sig, header_ver, tree_size = struct.unpack_from("<III", packed)
+    assert header_sig == 0x55AA1234 and header_ver == 1
+    assert tree_size + 12 < len(packed)
     assert read_vpk(packed) == resources
     with pytest.raises(ValueError, match="CRC"):
         read_vpk(packed[:-1] + bytes([packed[-1] ^ 1]))
+
+
+def test_vjs_resource_matches_upstream_sidecar_wrap():
+    import struct as _struct
+    from cs2archive.overlay.swift_demoui import _vjs_resource
+    source = b'"use strict";var SwiftDemoVoiceData={"schemaVersion":1};'
+    resource = _vjs_resource(b"\xef\xbb\xbf" + b"  \n" + source + b"\n ")
+    assert resource[48:] == source
+    assert _struct.unpack_from("<I", resource, 0)[0] == len(resource)  # patched file size
+    assert _struct.unpack_from("<I", resource, 4)[0] == 0x0004_000C  # vjs version 4
+    assert _struct.unpack_from("<I", resource, 8)[0] == 8  # Source 2 resource version
+    assert resource[16:20] == b"RED2" and _struct.unpack_from("<I", resource, 20)[0] == 28
+    assert resource[28:32] == b"DATA" and _struct.unpack_from("<I", resource, 32)[0] == 16
+    assert _struct.unpack_from("<I", resource, 36)[0] == len(source)
 
 
 def test_unrecognized_gameinfo_is_never_modified(tmp_path):
@@ -75,12 +111,12 @@ def test_unrecognized_gameinfo_is_never_modified(tmp_path):
 def test_concurrent_edit_is_preserved_and_recovery_keeps_original(tmp_path):
     import base64
     import json
-    original = b"SearchPaths\n{\n Game csgo\n}\n"
+    original = b"SearchPaths\n{\n Game csgo\n Mod csgo\n}\n"
     gameinfo = tmp_path / "gameinfo.gi"
     gameinfo.write_bytes(original)
     menu, session = tmp_path / "a.vpk", tmp_path / "b.vpk"
-    menu.write_bytes(b"a")
-    session.write_bytes(b"b")
+    menu.write_bytes(write_vpk({"panorama/layout/hud/a.vxml_c": b"a"}))
+    session.write_bytes(write_vpk({"panorama/scripts/hud/b.vjs_c": b"b"}))
     with pytest.raises(RuntimeError, match="changed during render"):
         with mounted_hud(tmp_path, menu, session):
             gameinfo.write_bytes(b"a concurrent user edit")
@@ -113,17 +149,19 @@ def test_swift_profile_can_resume_but_cannot_change_player_or_style(tmp_path):
             validate_render_profile(tmp_path, style, player)
 
 
-def test_speaking_rows_drop_swift_chrome_for_native_hud():
+def test_native_in_game_restyle_is_the_shipped_row_format():
+    # The user's requirement (2026-12-04): renders use the plain in-game HUD
+    # look, NOT Swift's own demo-UI dark-bar rows. The restyle must keep
+    # Swift's detection/data pipeline and only change the row presentation.
     source = (PACKAGE / "swift_demo_voice.js").read_text(encoding="utf-8")
-    adapted = patch_runtime(source, ["111"], {})
-    assert adapted.count("function _StyleNativeSpeaking(") == 1
-    assert 'notice.style.backgroundColor = "#00000000"' in adapted
-    assert "if (CS2ArchiveVoice.native) _StyleNativeSpeaking" in adapted
-    assert '"native": true' in adapted
-    chrome = patch_runtime(source, ["111"], {}, native=False)
-    assert '"native": false' in chrome
-    assert "if (CS2ArchiveVoice.native) _StyleNativeSpeaking" in chrome
-    assert chrome.count("function _StyleNativeSpeaking(") == 1
+    native = patch_runtime(source, ["111"], {}, native=True)
+    assert '"native": true' in native
+    assert 'notice.style.backgroundColor = "#00000000"' in native
+    assert native.count("function _StyleNativeSpeaking(") == 1
+    # Swift-format rows remain available for comparison footage.
+    swift = patch_runtime(source, ["111"], {}, native=False)
+    assert '"native": false' in swift
+    assert "if (CS2ArchiveVoice.native) _StyleNativeSpeaking" in swift
 
 
 def test_pinned_runtime_filters_team_after_slot_change_and_never_changes_audio(tmp_path):
@@ -145,21 +183,25 @@ def test_renderer_mounts_prepared_hud_with_names_and_restores_on_failure(tmp_pat
     from cs2archive.overlay import swift_demoui
     from types import SimpleNamespace
     gameinfo = tmp_path / "gameinfo.gi"
-    original = b"SearchPaths\n{\n Game csgo\n}\n"
+    original = b"SearchPaths\n{\n Game csgo\n Mod csgo\n}\n"
     gameinfo.write_bytes(original)
     menu, session = tmp_path / "menu-source.vpk", tmp_path / "session-source.vpk"
-    menu.write_bytes(b"menu")
-    session.write_bytes(b"session")
+    menu.write_bytes(write_vpk({"panorama/layout/hud/menu.vxml_c": b"menu"}))
+    session.write_bytes(write_vpk({"panorama/scripts/hud/session.vjs_c": b"session"}))
     calls = []
-    def prepared(demo, steam_id, output, names, *, native=True):
+    def prepared(demo, steam_id, output, names, *, native=False):
         calls.append((demo, steam_id, output, names, native))
         return menu, session
+    # render_pov requests the native in-game restyle (the shipped look).
     monkeypatch.setattr(swift_demoui, "prepare", prepared)
+    # demoparser2 is installed on Linux, and _demo_player_names would really parse
+    # this fake path and hard-fail (RENDER_DEMO_NAMES_UNAVAILABLE) before the mount.
+    monkeypatch.setattr(render_pov, "_demo_player_names", lambda demo: {})
     monkeypatch.setattr(render_pov, "GAME_CFG", tmp_path / "cfg")
     args = SimpleNamespace(voice_indicators="swift", rename='{"123":"donk"}')
     with pytest.raises(RuntimeError, match="capture failed"):
         with render_pov._voice_hud_session("demo.dem", tmp_path, "123", args):
-            assert b"cs2archive_swift" in gameinfo.read_bytes()
+            assert b"swift_demo_voice_session.vpk" in gameinfo.read_bytes()
             raise RuntimeError("capture failed")
     assert calls == [(Path("demo.dem"), "123", tmp_path, {"123": "donk"}, True)]
     assert gameinfo.read_bytes() == original

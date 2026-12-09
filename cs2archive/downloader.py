@@ -168,7 +168,17 @@ def extract_demo(archive_path: Path, dest_dir: Path) -> list[Path]:
     elif suffix == ".zst":
         result = [_extract_zst(archive_path, dest_dir)]
     elif suffix in (".zip", ".rar", ".7z"):
-        result = _extract_with_patool(archive_path, dest_dir)
+        try:
+            result = _extract_with_patool(archive_path, dest_dir)
+        except Exception as exc:  # noqa: BLE001 - fallback below, re-raised if it also fails
+            # patool only knows rar/unrar/7z/unar; the Arch box ships bsdtar,
+            # which reads RAR5 through libarchive. Without this a freshly
+            # downloaded GOTV archive could not be opened at all.
+            fallback = _extract_with_bsdtar(archive_path, dest_dir)
+            if fallback is None:
+                raise
+            print(f"  [extract] patool failed ({exc}); used bsdtar")
+            result = fallback
     elif suffix == ".dem":
         final_path = dest_dir / archive_path.name
         shutil.move(str(archive_path), str(final_path))
@@ -178,6 +188,24 @@ def extract_demo(archive_path: Path, dest_dir: Path) -> list[Path]:
 
     archive_path.unlink()
     return result
+
+
+def _extract_with_bsdtar(archive_path: Path, dest_dir: Path) -> list[Path] | None:
+    """Extract with bsdtar (libarchive) when patool has no rar/unrar binary."""
+    import subprocess
+
+    exe = shutil.which("bsdtar")
+    if not exe:
+        return None
+    r = subprocess.run([exe, "-xf", str(archive_path), "-C", str(dest_dir)],
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        return None
+    dems = sorted(dest_dir.rglob("*.dem"))
+    if not dems:
+        return None
+    print(f"  [extract] {len(dems)} demo(s) from {archive_path.name}")
+    return dems
 
 
 def _extract_gz(archive_path: Path, dest_dir: Path) -> Path:

@@ -1,17 +1,18 @@
 """Capture-resolution policy for POV / hook / intro renders.
 
-Policy (2026-12): **capture at the resolution the pro actually played at** —
-``player_accounts.json``'s ``resolution`` (prosettings), e.g. Jorko 1280x960
-4:3. It is fitted inside this desktop / the 2560x1440 export cap when the
-recorded resolution is bigger than the machine, but it is never raised.
+Policy (2026-12): **capture the POV's aspect ratio at the highest resolution
+this machine can render** (``capture_size_for_aspect``): the pro's aspect
+(4:3, 16:9, ...) drives the framing and the pixel count is the machine
+maximum, capped at the 2560x1440 export target. The pro's recorded
+resolution is used only as an aspect source when ``aspect_ratio`` is
+missing.
 
-Why the pro's own res and not the machine maximum (the old CR-17 policy): the
-delivered frame is stretched to 2560x1440 regardless, so rendering a 4:3 POV at
-1920x1440 only produced 2.25x the pixels to resample them back down — while
-changing the HUD/crosshair pixel geometry away from what the player actually
-saw. The aspect ratio is still what drives the framing (and the stretched
-delivery), so a 4:3 pro is still rendered 4:3; only the pixel count follows
-their own setting.
+At a fixed aspect every resolution shows the same view, FOV and model
+proportions; the differences are sampling density and sharpness. The
+crosshair was the open question (post-1.41.8 CVars are pixel values), so it
+was A/B'd against pro-res footage of the same round: CS2 scales it with the
+backbuffer (thickness 3 / span 7 at 1440p vs 2 / 4 at 960p), so the capture
+policy does not change its apparent size.
 
 The desktop ceiling still matters: CS2/HLAE cannot render a backbuffer taller
 than the desktop (``crosshair_code.effective_crosshair_height`` enforces the
@@ -51,11 +52,10 @@ DELIVERY_SIZE: tuple[int, int] = (EXPORT_MAX_WIDTH, EXPORT_MAX_HEIGHT)
 def delivery_size() -> tuple[int, int]:
     """Canvas every POV is delivered on: 2560x1440, aspect ignored.
 
-    Separate from the capture size on purpose. Capture follows the pro's own
-    prosettings resolution (``capture_size_for_player``) and is only scaled down
-    to fit this machine; the delivered frame is stretched to this canvas
-    regardless, so rendering a 4:3 POV at 1920x1440 only produced 2.25x the
-    pixels to resample them back down.
+    Separate from the capture size on purpose. Capture follows the POV's
+    aspect ratio at this machine's maximum (``capture_size_for_player``); the
+    delivered frame is stretched to this canvas regardless, so capturing
+    beyond it would only be downscaled again.
     """
     return DELIVERY_SIZE
 
@@ -234,7 +234,9 @@ def _recorded_resolution(account: dict) -> tuple[int, int] | None:
     """The pro's own in-game resolution from a player_accounts record.
 
     ``resolution`` ("1280x960") is the prosettings value; ``capture_width`` /
-    ``capture_height`` are its parsed twin and cover older records.
+    ``capture_height`` are its parsed twin and cover older records. Since the
+    2026-12 policy change this is only an **aspect source** for
+    ``capture_size_for_player``, not the capture size itself.
     """
     text = str(account.get("resolution") or "").strip().lower()
     if "x" in text:
@@ -277,26 +279,28 @@ def fit_within_machine(w: int, h: int) -> tuple[int, int]:
 def capture_size_for_player(account: dict | None) -> tuple[int, int] | None:
     """Capture WxH for a player_accounts.json record, or None if unknown.
 
-    **The pro's own resolution is the capture size** (2026-12). Rendering above
-    it fabricated pixels the player never had: the delivered video is stretched
-    to 2560x1440 anyway, so a 1280x960 POV is a 2x upscale either way —
-    capturing at 1920x1440 only meant rendering (and writing TGAs for) 2.25x the
-    pixels to resample them straight back down. Capturing the pro's exact res
-    also keeps the HUD/crosshair pixel geometry they actually played with.
+    **The aspect ratio at the machine maximum is the capture size** (2026-12).
+    At a fixed aspect the view, FOV and model proportions are identical at
+    every resolution, so the pro's own resolution adds no framing information
+    the aspect does not already carry; it only capped the pixel count at what
+    they happened to play at (e.g. 1280x960). The machine maximum keeps the
+    detail the delivery encode can use instead of starting from a small master
+    and upscaling.
 
-    The frame is fitted inside the desktop and the export cap (downscale only,
-    aspect preserved) when the recorded resolution is larger than this machine.
-    Falls back to the aspect-correct machine maximum for records with no usable
-    resolution.
+    The recorded resolution is still read when ``aspect_ratio`` is missing
+    (and ``capture_width``/``capture_height`` cover older records): it is the
+    only way to recover the aspect for those entries.
+
+    The frame is fitted inside the desktop and the export cap by
+    ``capture_size_for_aspect`` (aspect preserved, never upscaled past the
+    export target).
     """
     if not account:
         return None
-    exact = _recorded_resolution(account)
-    if exact:
-        return fit_within_machine(*exact)
     aspect = str(account.get("aspect_ratio") or "")
-    if not parse_aspect(aspect):
-        aspect = str(account.get("resolution") or "")
-    if not parse_aspect(aspect):
-        return None
-    return capture_size_for_aspect(aspect)
+    if parse_aspect(aspect):
+        return capture_size_for_aspect(aspect)
+    recorded = _recorded_resolution(account)
+    if recorded:
+        return capture_size_for_aspect(recorded[0] / recorded[1])
+    return None

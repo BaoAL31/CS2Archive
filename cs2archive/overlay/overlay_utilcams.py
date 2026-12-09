@@ -7,6 +7,7 @@ primitives (sprite gen, decode, paths) live in the CS2UtilArchive sibling.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from cs2archive.overlay._common import (
     PIP_MAX_SIMULTANEOUS,
     clip_is_done,
     pip_cameras_for_util_type,
+    pip_capture_dimensions,
     pip_render_dimensions,
     prefer_cs2util_scripts,
 )
@@ -242,6 +244,57 @@ def _util_slug_for_throw(throw: dict, demo_path: Path) -> tuple[str, str, str]:
     return util_id, util_slug, demo_id
 
 
+PIP_CAPTURE_STAMP = ".pip_capture_size.json"
+
+
+def _probe_video_size(path: Path) -> tuple[int, int] | None:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        parts = (r.stdout or "").strip().split(",")
+        return int(parts[0]), int(parts[1])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _ensure_pip_capture_cache(util_cams_root: Path, width: int, height: int) -> None:
+    """Invalidate cached flight clips rendered at a different source size.
+
+    Clip filenames don't encode the render resolution, and the resume check
+    only looks at size/frames. Without this stamp, 540x304 clips from a
+    960-tall POV would be silently reused after restoring the original
+    1920x1080 flight-cam capture.
+    """
+    stamp = util_cams_root / PIP_CAPTURE_STAMP
+    want = {"version": 1, "width": int(width), "height": int(height)}
+    try:
+        have = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        have = {}
+    if have == want:
+        return
+
+    stale: list[Path] = []
+    for clip in util_cams_root.rglob("flight*.mp4"):
+        if _probe_video_size(clip) != (width, height):
+            stale.append(clip)
+    # CSDM sequence resume can reuse old wrong-size raw captures too.
+    for seq in (util_cams_root / "_batch_workdir").rglob("sequence-*.mp4"):
+        stale.append(seq)
+    for path in stale:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if stale:
+        _log(f"  [pip] invalidated {len(stale)} cached flight/sequence clip(s) "
+             f"not rendered at {width}x{height}")
+    stamp.write_text(json.dumps(want, indent=2, sort_keys=True), encoding="utf-8")
+
+
 def _run_batch_util_cams_subprocess(
     demo_path: Path,
     steam_id: str,
@@ -266,6 +319,7 @@ def _run_batch_util_cams_subprocess(
     """
     import subprocess
     script_path = Path(__file__).resolve().parent / "render_util_cams.py"
+    project_root = Path(__file__).resolve().parents[2]
     # Extract demo_id from the per-demo data dir name. Caller passes the
     # leaf explicitly because the parent (data_dir) doesn't start with "demo=".
     # Leaf: "demo=2395002-furia-vs-falcons-m2-anubis" → "2395002-furia-vs-falcons-m2-anubis".
@@ -274,14 +328,13 @@ def _run_batch_util_cams_subprocess(
         demo_id = demo_data_dir_name[len("demo="):]
     elif data_dir and data_dir.name.startswith("demo="):
         demo_id = data_dir.name[len("demo="):]
-    # Pip render size derived from displayed pip geometry (video_height + max simultaneous).
-    # Explicit pip_width/height win; otherwise auto from pip_render_dimensions.
+    # Fixed high-res SOURCE capture; the overlay downscales it into the small
+    # PiP slot. Never use the delivered POV height here (a 960-tall POV used
+    # to produce 540x304 flight clips).
     if pip_width is not None and pip_height is not None:
         rw, rh = int(pip_width), int(pip_height)
     else:
-        vh = int(video_height) if video_height else 1440
-        pm = int(pip_max) if pip_max is not None else PIP_MAX_SIMULTANEOUS
-        rw, rh = pip_render_dimensions(vh, pm, supersample=float(pip_supersample))
+        rw, rh = pip_capture_dimensions()
     cmd = [
         sys.executable, str(script_path),
         "--util-cams-root", str(util_cams_root.resolve()),
@@ -290,7 +343,6 @@ def _run_batch_util_cams_subprocess(
         "--chunk-size", str(chunk_size),
         "--pip-width", str(rw),
         "--pip-height", str(rh),
-        "--video-height", str(int(video_height) if video_height else 1440),
     ]
     if pip_max is not None:
         cmd += ["--pip-max", str(int(pip_max))]
@@ -308,9 +360,20 @@ def _run_batch_util_cams_subprocess(
     demos_dir = _CS2UTIL_ROOT / "demos" / "extracted"
     cmd += ["--demos-dir", str(demos_dir.resolve())]
     _log(f"  [flight] CMD: {' '.join(cmd)} (pip {rw}x{rh})")
+    # Settings load .env from CWD; running from an arbitrary util_cams parent
+    # made cs2util_root fall back to the Windows path and broke the bare
+    # ``render.*`` imports in the child. Pin both CWD and the dependency paths.
+    child_env = os.environ.copy()
+    child_env["CS2UTIL_ROOT"] = str(_CS2UTIL_ROOT)
+    child_pythonpath = [str(project_root), str(_CS2UTIL_ROOT), str(_CS2UTIL_ROOT / "scripts")]
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    if existing_pythonpath:
+        child_pythonpath.append(existing_pythonpath)
+    child_env["PYTHONPATH"] = os.pathsep.join(child_pythonpath)
     try:
         result = subprocess.run(
-            cmd, cwd=str(util_cams_root.parent.parent.parent),
+            cmd, cwd=str(project_root),
+            env=child_env,
             check=False,
             timeout=3600,
             capture_output=True,
@@ -368,6 +431,7 @@ def _scan_utility_cams_clips(video_path: Path) -> dict[str, Path]:
         throw_map = poses.get("_throws", {})
         if not throw_map:
             continue
+        expected_cameras = poses.get("_cameras") or "flight"
         mp4s = sorted(poses_f.parent.glob("*.mp4"))
         if not mp4s:
             continue
@@ -381,6 +445,7 @@ def _scan_utility_cams_clips(video_path: Path) -> dict[str, Path]:
             ]
             if not matching:
                 matching = [m for m in mp4s if f"_{slug}" in m.stem or m.stem.endswith(slug)]
+            expected = poses_f.parent / f"{clip_name_for_cameras(expected_cameras, tid)}.mp4"
             combined = [
                 m for m in matching
                 if "flight" in m.name and "detonate" in m.name
@@ -389,11 +454,13 @@ def _scan_utility_cams_clips(video_path: Path) -> dict[str, Path]:
                 m for m in matching
                 if m.name.startswith("flight") and "detonate" not in m.name
             ]
-            # Prefer the clean flight-only standalone: the combined
-            # flight+detonate deliverable carries CS2UtilArchive's burned
-            # keyboard/mouse input overlay, which must not appear in a PiP.
-            pick = flight[0] if flight else (
-                combined[0] if combined else (matching[0] if matching else None)
+            # PiP renders burn_input_overlay=False, so the combined
+            # flight+detonate deliverable is keycap-free and includes the
+            # detonate/showcase view the POV expects. Use the clip named by
+            # _cameras; the old flight-only preference silently dropped the
+            # post-flight segment for smokes/fire.
+            pick = expected if expected in matching else (
+                combined[0] if combined else (flight[0] if flight else (matching[0] if matching else None))
             )
             if pick is not None and clip_is_done(pick):
                 pre_rendered[tid] = pick
@@ -434,7 +501,7 @@ def _count_expected_flight_clips(
     first-per-util selection as the render path) — the validator must match
     what the compositor actually places.
     """
-    from cs2archive.overlay.lineup_freeze import (
+    from cs2archive.overlay.lineup_select import (
         keep_first_per_util,
         select_window_throws,
         split_straightforward,
@@ -495,7 +562,6 @@ def _render_throw_flight_clips(
     round_tick_ranges: dict[int, tuple[int, int]] | None = None,
     total_duration_seconds: float = 0.0,
     util_cams_root: Path | None = None,
-    freeze_plan: dict[str, Any] | None = None,
     include_straightforward: bool = True,
 ) -> list[PipClip]:
     """Render CSDM flight clips for each player throw.
@@ -542,7 +608,7 @@ def _render_throw_flight_clips(
     # expected-clip validator applies, so the counts stay honest).
     # Window-filter first so a cut (freeze/death) instance never shadows a
     # watchable repeat.
-    from cs2archive.overlay.lineup_freeze import keep_first_per_util, select_window_throws
+    from cs2archive.overlay.lineup_select import keep_first_per_util, select_window_throws
     windowed = select_window_throws(throws, round_tick_ranges)
 
     # Load trajectories once (per-throw chase-cam injection needs them).
@@ -552,7 +618,7 @@ def _render_throw_flight_clips(
     # Only non-straightforward lineups get rendered/PiP'd/frozen.
     # Straightforward tosses are skipped entirely (fail-safe keeps all when
     # classification cannot run). Then keep the first throw per util.
-    from cs2archive.overlay.lineup_freeze import split_straightforward
+    from cs2archive.overlay.lineup_select import split_straightforward
     throws, _straight_dropped = split_straightforward(
         windowed, data_dir=data_dir,
         include_straightforward=include_straightforward)
@@ -592,16 +658,16 @@ def _render_throw_flight_clips(
         resolved.mkdir(parents=True, exist_ok=True)
         util_cams_root = resolved
 
-    # Build per-round frame ranges from round_offsets. The offsets are the
-    # PRISTINE ones when a freeze pass ran, so the range must also use the
-    # pristine total frame count (frozen count minus inserted hold frames).
-    pristine_frame_count = frame_count - (
-        int(freeze_plan.get("total_frames", 0)) if freeze_plan else 0
-    )
+    # Flight clips must be a fixed high-res source; invalidate old clips
+    # rendered at the delivered PiP size before any resume scan.
+    _ensure_pip_capture_cache(util_cams_root, *pip_capture_dimensions())
+
+    # Build per-round frame ranges from round_offsets (the video's own
+    # timeline — no holds are inserted into it).
     round_frame_ranges = {}
     if round_offsets and round_tick_ranges:
         round_frame_ranges = _build_round_frame_ranges(
-            round_offsets, round_tick_ranges, fps, pristine_frame_count,
+            round_offsets, round_tick_ranges, fps, frame_count,
         )
         _log(f"  [flight] {len(round_frame_ranges)} round frame ranges")
 
@@ -643,23 +709,12 @@ def _render_throw_flight_clips(
         # batch_util_cams.py expects the PARENT (containing demo=* subdirs).
         # Pass both: parent to the subprocess, leaf to extract --demo-id.
         data_dir_parent = data_dir.parent
-        # Probe actual video height so pip sizing matches the rendered POV (1440 default).
-        _vh: int | None = None
-        if video_path is not None and video_path.is_file():
-            try:
-                import subprocess as _sp, json as _js
-                _r = _sp.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "json", str(video_path)], capture_output=True, text=True, timeout=10)
-                _vh = int(_js.loads(_r.stdout)["streams"][0]["height"])
-            except Exception:
-                _vh = None
-        # Derive height from frame_count/fps fallback not needed; pip size uses vh.
         rc = _run_batch_util_cams_subprocess(
             demo_path=demo_path,
             steam_id=steam_id,
             data_dir=data_dir_parent,
             util_cams_root=util_cams_root,
             demo_data_dir_name=data_dir.name,
-            video_height=_vh,
         )
         if rc != 0:
             _log(f"  [flight] batch render FAILED (rc={rc}) — aborting flight clips")
@@ -708,14 +763,6 @@ def _render_throw_flight_clips(
             start_frame = int((throw_tick - first_round_tick) * fps / TICKRATE)
         else:
             start_frame = int(throw_tick * fps / TICKRATE)
-
-        # Map the pristine frame past any freeze holds whose anchor it follows
-        # (the video is frozen; the sidecar/ranges above are pristine).
-        if freeze_plan:
-            from cs2archive.overlay.lineup_freeze import expand_frame
-            if round_end_frame is not None:
-                round_end_frame = expand_frame(round_end_frame, freeze_plan)
-            start_frame = expand_frame(int(start_frame), freeze_plan)
 
         start_frame = max(0, int(start_frame))
 

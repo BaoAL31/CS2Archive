@@ -846,11 +846,12 @@ def run_csdm(cmd: list[str], label: str, expected: Path | None = None,
         return run_csdm(cmd, f"{label} (challengermode)", expected)
 
     return _finish_csdm(cmd, label, expected, time.time() - t0,
-                        result.returncode, err)
+                        result.returncode, err, output_dir=output_dir)
 
 
 def _finish_csdm(cmd: list[str], label: str, expected: Path | None,
-                 elapsed: float, returncode: int, err: str) -> Path | None:
+                 elapsed: float, returncode: int, err: str,
+                 *, output_dir: Path | None = None) -> Path | None:
     """Post-process a completed CSDM run. Returns the produced video Path, or
     the string "RETRY_CHALLENGERMODE" when the demo needs a challengermode
     source re-run, or exits on failure."""
@@ -861,15 +862,32 @@ def _finish_csdm(cmd: list[str], label: str, expected: Path | None,
         print("FAILED - Steam is not running.")
         sys.exit(1)
 
-    if "Raw files not found" in err:
-        print("FAILED - HLAE produced no video (check absolute --output; see AGENTS.md).")
-        sys.exit(1)
+    out_dir: Path | None = output_dir
+    if out_dir is None:
+        for i, a in enumerate(cmd):
+            if a == "--output" and i + 1 < len(cmd):
+                out_dir = Path(cmd[i + 1])
+                break
 
-    out_dir: Path | None = None
-    for i, a in enumerate(cmd):
-        if a == "--output" and i + 1 < len(cmd):
-            out_dir = Path(cmd[i + 1])
-            break
+    def _fresh_videos() -> list[Path]:
+        if out_dir is None or not out_dir.is_dir():
+            return []
+        return [
+            p for p in out_dir.rglob("*")
+            if p.suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"}
+            and p.name != "combined.mp4" and p.stat().st_size >= 1_048_576
+        ]
+
+    if "Raw files not found" in err:
+        # On Linux the streaming encoder consumes/deletes the raw TGAs as
+        # CS2 writes them, so CSDM's own batch-end encode often reports
+        # "Raw files not found" *after* our streamed MP4s landed. Only fail
+        # when there is no real output — otherwise trust the streamed video.
+        if not (expected is not None and expected.is_file()
+                and expected.stat().st_size >= 1_048_576) and not _fresh_videos():
+            print("FAILED - HLAE produced no video (check absolute --output; see AGENTS.md).")
+            sys.exit(1)
+        print("  [WARN] CSDM reported 'Raw files not found' but streamed video exists")
 
     if returncode != 0:
         # Native Linux CSDM sometimes exits non-zero after reporting a game
@@ -1436,11 +1454,11 @@ def main() -> None:
                              "specifically problematic demos.")
     args = parser.parse_args()
 
-    # Capture resolution: the pro's OWN prosettings resolution (2026-12),
-    # scaled down only to fit this desktop / the export cap. Their aspect ratio
-    # still drives the framing. The aspect MUST be known: falling back to 16:9
-    # silently rendered a 4:3 player (dem0n, 2026-11-07) into a 16:9 frame —
-    # wrong FOV, wrong framing, hours wasted. Unknown aspect is a hard fail.
+    # Capture resolution: the POV's aspect ratio at this machine's maximum
+    # (2026-12), capped by the desktop and the 2560x1440 export target. The
+    # aspect MUST be known: falling back to 16:9 silently rendered a 4:3
+    # player (dem0n, 2026-11-07) into a 16:9 frame — wrong FOV, wrong framing,
+    # hours wasted. Unknown aspect is a hard fail.
     from cs2archive.capture_res import capture_size_for_aspect, capture_size_for_player
 
     _acct = None

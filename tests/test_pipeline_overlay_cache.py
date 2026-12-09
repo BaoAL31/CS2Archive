@@ -40,7 +40,7 @@ def _digest(path: Path) -> str:
 
 def _args(**kw):
     base = {"overlay_style": None, "overlay_anim": "instant",
-            "keyboard": True, "freeze": False, "straightforward_filter": False}
+            "keyboard": True, "straightforward_filter": False}
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -62,10 +62,9 @@ def test_look_records_pinned_style_and_anim():
     assert look["anim"] == "decay"
 
 
-def test_look_records_keyboard_and_freeze():
-    look = _overlay_look(_args(keyboard=False, freeze=True))
+def test_look_records_keyboard():
+    look = _overlay_look(_args(keyboard=False))
     assert look["keyboard"] is False
-    assert look["freeze"] is True
 
 
 def test_look_records_straightforward_filter():

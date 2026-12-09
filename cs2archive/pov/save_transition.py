@@ -156,10 +156,16 @@ def dissolve_junctions(
         cur_a = nxt_a
     fc = ";".join(parts)
 
+    # VAAPI encodes hardware frames: the encoder side of the graph has to end with
+    # format=nv12,hwupload, otherwise ffmpeg fails "A hardware device reference is
+    # required to upload frames to" / "Impossible to convert between the formats"
+    # (measured). Kept as a separate graph for the CPU retry, which feeds libx264
+    # software frames.
+    fc_hw = f"{fc};[{cur_v}]format=nv12{encode.hw_upload()}[vout]"
     cmd = [
         settings.ffmpeg_exe, "-y", "-i", str(src), "-i", str(src),
-        "-filter_complex", fc,
-        "-map", f"[{cur_v}]", "-map", f"[{cur_a}]",
+        "-filter_complex", fc_hw,
+        "-map", "[vout]", "-map", f"[{cur_a}]",
         *encode.codec_args(encode.DISSOLVE),
         "-profile:v", "high", "-pix_fmt", "yuv420p", "-level", "5.1",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",

@@ -4,6 +4,8 @@ Pure-function tests — no CS2, no demo, no ffmpeg run.
 """
 from __future__ import annotations
 
+import os
+
 import sys
 from pathlib import Path
 
@@ -1237,7 +1239,10 @@ def _hook_timeline(tmp_path, *, steam_id="7"):
 def test_render_hook_uses_hardened_wrapper_and_version_gate(monkeypatch, tmp_path):
     """The hook must render through hook_aware (AfxHook query + ffmpeg
     delta + fast named-stage failure), never the legacy shorts poller —
-    and it must pass the version gate first like the POV render."""
+    and on Windows it must pass the HLAE/PE version gate first like the POV
+    render. On a POSIX host both are Windows-only (HLAE is an injected hook and
+    the gate reads version.dll), so the hook renders through CSDM's native "CS"
+    recorder instead of failing RENDER_NO_HLAE_INSTALLED."""
     import cs2archive.pov.render_hook as rh
     import cs2archive.pov.render_version_check as rvc
 
@@ -1266,7 +1271,10 @@ def test_render_hook_uses_hardened_wrapper_and_version_gate(monkeypatch, tmp_pat
                         lambda d, n: [tmp_path / "seg.mp4"])
     out = rh.render_hook(_hook_timeline(tmp_path), width=1280, height=960,
                          min_seconds=1.0)
-    assert gated, "version gate must run before the CSDM launch"
+    if os.name == "nt":
+        assert gated, "version gate must run before the CSDM launch"
+    else:
+        assert not gated, "HLAE/PE gate is Windows-only; it must be skipped on POSIX"
     assert calls["label"] == "hook"
     assert calls["cmd"][:2] == [rh.CSDM, "video"]
     assert "--config-file" in calls["cmd"]
@@ -1276,6 +1284,18 @@ def test_render_hook_uses_hardened_wrapper_and_version_gate(monkeypatch, tmp_pat
     assert calls["timeout"] == 150.0
     assert out == tmp_path
     assert (tmp_path / "hook_render.json").is_file()
+
+
+def test_hook_finds_csdm_uuid_sequence_directory(tmp_path):
+    """Linux CSDM puts hook segments in a UUID child, not N-sequence dirs."""
+    from cs2archive.shorts.render_shorts import _find_sequence_files
+
+    uuid_dir = tmp_path / "8ab8948f-c264-47a8-a186-ad1abda46c5b"
+    uuid_dir.mkdir()
+    segment = uuid_dir / "sequence-1-tick-75304-to-76047.mp4"
+    segment.write_bytes(b"fake segment")
+
+    assert _find_sequence_files(tmp_path, 1) == [segment]
 
 
 def test_render_hook_hook_failure_exits_loudly(monkeypatch, tmp_path):

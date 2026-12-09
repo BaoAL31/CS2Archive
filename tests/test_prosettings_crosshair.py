@@ -126,6 +126,18 @@ def test_rgb_without_color_name_is_emitted():
     assert "cl_crosshaircolor_b 255" in cvars
 
 
+def test_half_outline_keeps_its_mode_color_and_alpha():
+    # frozen's prosettings entry: outline "Half" (game mode 2), black at
+    # alpha 150. The old _yes_no() mapping returned None for "Half" and
+    # dropped the line, leaving CS2's full opaque outline in the render.
+    cvars = crosshair_convars({
+        "cl_crosshair_drawoutline": "Half",
+        "cl_crosshairoutline_r": "0", "cl_crosshairoutline_g": "0",
+        "cl_crosshairoutline_b": "0", "cl_crosshairoutline_a": "150"})
+    assert "cl_crosshair_drawoutline 2" in cvars
+    assert "cl_crosshairoutline_a 150" in cvars
+
+
 def test_summary_names_style_size_color():
     out = scrape_player_crosshair("donk", session=_Sess())
 

@@ -30,7 +30,8 @@ def fake_csgo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "original": base64.b64encode(orig).decode(),
         "mounted_sha256": sd._sha(mounted),
     }))
-    (csgo / sd.MOUNT).mkdir(parents=True)
+    (csgo / "overrides").mkdir()
+    (csgo / sd.MENU_VPK).write_bytes(b"stranded menu")
     menu = tmp_path / "menu.vpk"
     menu.write_bytes(b"m")
     sess = tmp_path / "session.vpk"
@@ -41,9 +42,10 @@ def fake_csgo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_stranded_mount_heals_and_restores(fake_csgo):
     sd, csgo, orig, menu, sess = fake_csgo
     with sd.mounted_hud(csgo, menu, sess):
-        assert b"cs2archive_swift" in (csgo / "gameinfo.gi").read_bytes()
+        assert b"swift_demo_voice_session.vpk" in (csgo / "gameinfo.gi").read_bytes()
     assert (csgo / "gameinfo.gi").read_bytes() == orig
     assert not (csgo / sd.JOURNAL).exists()
+    assert not (csgo / sd.MENU_VPK).exists()
 
 
 def test_unrelated_gameinfo_error_still_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

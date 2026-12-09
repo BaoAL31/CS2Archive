@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 _DICT = "ABCDEFGHJKLMNOPQRSTUVWXYZabcdefhijkmnopqrstuvwxyz23456789"
 _DICT_LEN = len(_DICT)
@@ -194,13 +195,23 @@ def _round_half_up(value: float) -> int:
 
 def effective_crosshair_height(requested: int) -> int:
     """HLAE cannot exceed the desktop; convert pixels for the height CS2 actually runs."""
-    try:
-        import ctypes
-        desktop_h = int(ctypes.windll.user32.GetSystemMetrics(1))  # SM_CYSCREEN
-        if desktop_h >= 600:
-            return min(int(requested), desktop_h)
-    except Exception:
-        pass
+    desktop_h: int | None = None
+    if os.name == "nt":
+        try:
+            import ctypes
+            desktop_h = int(ctypes.windll.user32.GetSystemMetrics(1))  # SM_CYSCREEN
+        except Exception:
+            pass
+    else:
+        # Linux has no GetSystemMetrics; reuse the same fallback probe as the
+        # render capture policy so both agree on the backbuffer ceiling.
+        try:
+            from cs2archive.capture_res import desktop_height
+            desktop_h = desktop_height()
+        except ImportError:
+            pass
+    if desktop_h is not None and desktop_h >= 600:
+        return min(int(requested), desktop_h)
     return int(requested)
 
 
@@ -267,7 +278,9 @@ def crosshair_to_convars(ch: dict, *, screen_height: int = 1440) -> list[str]:
         r, g, b = PRESET_RGB[color]
 
     alpha = int(ch["alpha"]) if ch.get("alphaEnabled", True) else 255
-    outline = 1 if ch["outlineEnabled"] else 0  # 2 = half-outline (unused)
+    # Keep the game's 2-bit outline mode (0 none, 1 full, 2 half, ...): the
+    # boolean form rendered a half outline as a full one.
+    outline = int(ch.get("outlineMode", 1 if ch["outlineEnabled"] else 0))
 
     lines = [
         f"cl_crosshairstyle {style}",
@@ -288,4 +301,10 @@ def crosshair_to_convars(ch: dict, *, screen_height: int = 1440) -> list[str]:
         f"cl_crosshair_dynamic_splitalpha_outermod {ch['outerSplitAlpha']}",
         f"cl_crosshair_dynamic_maxdist_splitratio {ch['splitSizeRatio']}",
     ]
+    for src, cvar in (("outlineRed", "cl_crosshairoutline_r"),
+                      ("outlineGreen", "cl_crosshairoutline_g"),
+                      ("outlineBlue", "cl_crosshairoutline_b"),
+                      ("outlineAlpha", "cl_crosshairoutline_a")):
+        if ch.get(src) is not None:
+            lines.append(f"{cvar} {int(ch[src])}")
     return lines

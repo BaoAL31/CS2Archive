@@ -9,8 +9,9 @@ from pathlib import Path
 
 
 import cs2archive.pov.generate_outro as generate_outro
+from cs2archive.config import settings
 
-FFMPEG = r"C:\Users\jembo\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe"
+FFMPEG = settings.ffmpeg_exe
 
 
 def test_render_frame_size() -> None:

@@ -70,11 +70,18 @@ class UploadLock:
         self.handle = None
 
     def __enter__(self):
-        import msvcrt
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, "a+", encoding="ascii")
         try:
-            msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                # POSIX: fcntl.flock is the advisory equivalent; the old
+                # unconditional `import msvcrt` failed on Linux before any
+                # lock was even attempted.
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             self.handle.close()
             self.handle = None
@@ -84,12 +91,16 @@ class UploadLock:
         return self
 
     def __exit__(self, *_):
-        import msvcrt
         if self.handle is None:
             return
         try:
-            self.handle.seek(0)
-            msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
         finally:

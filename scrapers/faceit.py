@@ -636,39 +636,64 @@ def _ensure_repeek_roster(match_id: str, dem_stem: str | None = None) -> None:
 
 
 def _launch_context():
-    """Launch the authenticated Chrome context via CDP debug Chrome.
+    """Launch the authenticated FACEIT context from the persistent profile.
 
-    Runs ``cs2archive/misc/launch-debug-chrome.ps1`` which seeds cookies from the
-    main logged-in Chrome profile (``Profile 2``) into ``~/.chrome-debug`` and
-    launches a CDP-debuggable Chrome on port 9221. We then connect over CDP so
-    the FACEIT room renders authenticated (Watch Demo button present) using the
-    main profile's live session — no separate FACEIT login needed.
+    On Windows this used a CDP debug Chrome seeded from the main profile. The
+    portable path is a headed Playwright persistent context on
+    ``.sessions/faceit``, created by ``faceit_login_launcher.py``. The profile
+    keeps the FACEIT session between runs, so the Watch Demo button renders
+    authenticated without re-login.
 
     Clicks are humanized via ``_human_click`` (jittered mouse path + delays) to
     avoid FACEIT bot detection.
     """
+    import shutil
     from playwright.sync_api import sync_playwright
 
-    _ensure_cdp_chrome()
-
     pw = sync_playwright().start()
-    browser = None
-    for _ in range(20):
-        try:
-            browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{_CDP_PORT}")
-            browser.contexts  # verify alive
-            break
-        except Exception:
-            time.sleep(1)
-    if browser is None:
-        pw.stop()
-        raise RuntimeError("Could not connect to debug Chrome on CDP port 9221")
-    return pw, browser
+    options: dict = {
+        "headless": False,
+        "viewport": {"width": 1920, "height": 1080},
+        "locale": "en-US",
+        "ignore_default_args": ["--enable-automation"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            # Existing hyprland.lua scraper-browsers rule parks
+            # ^scraper-chromium$ on workspace 9 silent, no focus.
+            "--class=scraper-chromium",
+        ],
+    }
+    if shutil.which("google-chrome") or shutil.which("google-chrome-stable"):
+        options["channel"] = "chrome"
+    else:
+        chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+        if not chromium:
+            pw.stop()
+            raise RuntimeError("FACEIT browser needs Chrome or Chromium on PATH")
+        options["executable_path"] = chromium
+
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    context = pw.chromium.launch_persistent_context(str(PROFILE_DIR), **options)
+
+    class _BrowserProxy:
+        """Minimal CDP-browser shim so downstream page handling is unchanged."""
+
+        def __init__(self, ctx):
+            self.contexts = [ctx]
+            self._context = ctx
+
+        def close(self):
+            self._context.close()
+
+    return pw, _BrowserProxy(context)
 
 
 def _kill_debug_chrome() -> None:
-    """Quit the ~/.chrome-debug instance only (not the user's main Chrome)."""
+    """Quit the legacy Windows debug Chrome; no-op on portable profiles."""
+    import os
     import subprocess
+    if os.name != "nt":
+        return
     subprocess.run(
         [
             "powershell",
@@ -1410,8 +1435,8 @@ def _download_demo_browser(match_id: str, match_info: MatchInfo, started) -> Dow
                     "[red]   [AUTH] FACEIT is not logged in — the Watch Demo button is hidden.[/red]"
                 )
                 console.print(
-                    "[yellow]   Fix: run `cs2archive/misc/launch-debug-chrome.ps1`, log into FACEIT in the "
-                    "opened Chrome, then retry.[/yellow]"
+                    "[yellow]   Fix: run `.venv/bin/python cs2archive/faceit/faceit_login_launcher.py`, "
+                    "log into FACEIT in the opened Chromium, close it, then retry.[/yellow]"
                 )
                 return DownloadResult(
                     match=match_info, status=DownloadStatus.FAILED,

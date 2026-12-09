@@ -165,6 +165,43 @@ Even in the counterfactual case where a resolution-ish convar *did* carry `FCVAR
 
 ---
 
+## 2026-12-05 Linux CSDM probe: no in-game 2560x1440 stretched mode
+
+Measured on this box (2560x1440 X11 desktop, CS2 730 via CSDM 2.x), using one
+round of `2400498-liquid-vs-bc-game-nuke.dem` (Jorko, 4:3 Stretched) and
+`render_pov.py --rounds 1 --no-verify`:
+
+- CSDM generates `cs2_video.txt` by parsing the most recently modified Steam
+  copy and overwriting only `setting.defaultres`, `setting.defaultresheight`,
+  `setting.fullscreen`, `setting.nowindowborder` and
+  `setting.coop_fullscreen`. Any `setting.aspectratiomode` already in the file
+is preserved, so it can be set deliberately for a probe.
+- `--width 2560 --height 1440` with `setting.aspectratiomode` 0 or 2 produced
+  a 2560x1440 clip with **native 16:9 FOV and HUD** — pixel geometry matched
+  an ordinary 16:9 render, not the fat/stretched 4:3 look.
+- `--width 1920 --height 1440` with mode 0 **and** mode 2 both produced the
+  same true 4:3 FOV (narrower world view, thin native HUD). Aspect mode did
+  not select or stretch the aspect; the render dimensions did. The compiled
+  video settings layout exposes an `Aspect_Ratio` dropdown with `Normal`,
+  not a stretched/black-bars toggle (CS2Video strings contain
+  `AspectRatio4x3`/`AspectRatio16x9` as Panorama UI classes only).
+- Injected `sv_cheats 1; fov_cs_debug 90` at 2560x1440 reproduced the 4:3
+  **world FOV**, matching a 4:3 frame stretched to 16:9, but left the HUD at
+  native 16:9 proportions. It is therefore an FOV approximation, not the
+  display-layer stretch the pro's `Stretched` setting implies.
+
+Conclusion: the three requirements "capture 2560x1440", "true stretched 4:3
+(HUD included)" and "no post-capture stretch" cannot all be met by the
+current CS2/CSDM path. **Superseded 2026-12-06 — see the follow-up section at
+the end: the stretch is display-side only, so it is applied once at the
+delivery encode.** Either keep the authentic 1920x1440 4:3 master, do an
+explicit 2560x1440 export resize (ffmpeg stretch), or accept the FOV-only
+`fov_cs_debug` approximation. A stored `scaling_mode: Stretched` on the card
+describes the player's GPU-driver display scaling, which HLAE's `mirv_streams`
+captures before it is applied.
+
+---
+
 ## Summary Table
 
 | Question | Answer | Confidence |
@@ -203,3 +240,42 @@ Even in the counterfactual case where a resolution-ish convar *did* carry `FCVAR
 - [Steam Community: CS2 — Guide to all settings for your CFG](https://steamcommunity.com/sharedfiles/filedetails/?id=3038202828)
 - [CS2 Config File Guide — CS2.eu](https://cs2.eu/news/cs2-config-file-guide-autoexec-video-settings-and-custom-configs)
 - [Counter-Strike 2 ConVars/Commands Dump — gist](https://gist.github.com/SuGolYolLom/7637a0a427c41e9668fdc0ea2fe1a78a), [SuGolYolLom/CS2-Cvars-Cmds](https://github.com/SuGolYolLom/CS2-Cvars-Cmds)
+
+## 2026-12-06 follow-up: the stretch is display-side, so deliver it at encode time
+
+The 2026-12-05 probe left three mutually exclusive options. Re-probed with one-round
+renders of `2400498-liquid-vs-bc-game-nuke.dem` (Jorko — prosettings: 1280x960, 4:3,
+**Stretched**), each candidate mechanism was tested directly:
+
+| Probe | Result |
+|---|---|
+| `--width 2560 --height 1440` + `r_aspectratio 0` (the only aspect cvar registered in `libengine2.so`) | 2560x1440 clip with **native 16:9 FOV** — wider horizontal world than the 4:3 render, HUD unstretched. Inert. |
+| `setting.aspectratiomode` 0/2 at 2560x1440 (2026-12-05) | same native 16:9 framing. Inert. |
+| CSDM forced to `ds.Fullscreen` instead of `ds.FullscreenWindowed` (`-fullscreen`), 1920x1440 | 1920x1440 clip, unchanged. Linux has no fullscreen mode to hand to the driver. |
+| gamescope `-w 1920 -h 1440 -W 2560 -H 1440 -S stretch --backend wayland` | screen stretched, **capture still 1920x1440** |
+
+Two structural facts explain all of it:
+
+1. **CS2 has no stretch setting.** The compiled video-settings layout and every
+   localisation table carry exactly three aspect options — `SFUI_Settings_Normal`
+   ("Normal 4:3"), `SFUI_Settings_Widescreen_16_9`, `SFUI_Settings_Widescreen_16_10` —
+   and the string `Stretch` does not exist in any `pak01_*.vpk` outside model/material
+   data. "Stretched" is a *display* mode: the GPU driver's Full-screen scaling (Windows)
+   or the compositor's scaler (gamescope `-S stretch` on this box).
+2. **`startmovie` dumps the render backbuffer.** Capture size == `-width/-height`, always:
+   a 2560x1440 request lands 2560x1440 TGAs, a 1920x1440 request lands 1920x1440 TGAs even
+   when gamescope's output is 2560x1440. The display scaler runs after that framebuffer
+   exists, so it can never appear in the captured frames.
+
+**Adopted:** capture at the pro's own prosettings resolution (Jorko 1280x960) and ship
+that frame unchanged — no stretch, no resample. gamescope runs with
+`-w <render> -h <render> -W 2560 -H 1440 -S stretch`, which is what the operator sees on
+screen during a render (the Linux equivalent of the GPU control panel's Full-screen
+scaling a pro's `Stretched` setting relies on); it never reaches the captured frames.
+The only resize left in the codebase is the explicit `--width/--height` opt-in, which
+`overlay_pov(target_size=...)` folds into the overlay's own encode.
+
+This is the same operation a pro's driver performs — a non-uniform horizontal scale of
+the finished 4:3 frame — just applied at the last encode instead of at scanout, which is
+the only place it can be applied on a path that records the framebuffer rather than the
+screen.
